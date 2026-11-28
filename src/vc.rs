@@ -20,11 +20,19 @@ use crate::types::{Ty, TypeInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum VcKind {
-    Requires { callee: String, index: usize },
-    Ensures { index: usize },
+    Requires {
+        callee: String,
+        index: usize,
+    },
+    Ensures {
+        index: usize,
+    },
     Overflow,
     DivZero,
     Bounds,
+    /// The requires of a spec obligation contradict each other. Unlike the
+    /// others, `proved` here is a defect of the spec (D35).
+    Vacuous,
 }
 
 impl VcKind {
@@ -35,6 +43,7 @@ impl VcKind {
             VcKind::Overflow => "overflow",
             VcKind::DivZero => "div-zero",
             VcKind::Bounds => "bounds",
+            VcKind::Vacuous => "vacuous",
         }
     }
 
@@ -45,6 +54,7 @@ impl VcKind {
             VcKind::Overflow => "overflow".into(),
             VcKind::DivZero => "div-zero".into(),
             VcKind::Bounds => "bounds".into(),
+            VcKind::Vacuous => "vacuous".into(),
         }
     }
 }
@@ -100,7 +110,34 @@ impl Obligation {
 pub fn generate(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
     let mut out = Vec::new();
     for d in &m.fns {
-        let mut x = Exec {
+        let mut x = Exec::new(m, ty, d);
+        x.function(d);
+        out.append(&mut x.out);
+    }
+    out
+}
+
+/// For each spec obligation with requires, a `vacuous` VC whose goal is
+/// `false` under the requires: `proved` means no input satisfies them, and
+/// the counterexample of `failed` is an input that does.
+pub fn vacuity(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
+    let mut out = Vec::new();
+    for d in m.fns.iter().filter(|d| d.is_obligation() && !d.spec.requires.is_empty()) {
+        let mut x = Exec::new(m, ty, d);
+        x.emit = false;
+        let mut env = x.params(d);
+        x.assume_requires(d, &mut env);
+        x.emit = true;
+        let at = Origin::of(&d.spec.requires[0].expr);
+        x.require(VcKind::Vacuous, at, "false".into());
+        out.append(&mut x.out);
+    }
+    out
+}
+
+impl<'a> Exec<'a> {
+    fn new(m: &'a Module, ty: &'a TypeInfo, d: &FnDecl) -> Exec<'a> {
+        Exec {
             m,
             ty,
             fn_name: d.name.clone(),
@@ -117,11 +154,8 @@ pub fn generate(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
             counted: HashMap::new(),
             defs: Vec::new(),
             perms: Vec::new(),
-        };
-        x.function(d);
-        out.append(&mut x.out);
+        }
     }
-    out
 }
 
 #[derive(Clone)]
@@ -382,6 +416,34 @@ impl<'a> Exec<'a> {
     // ---------- functions ----------
 
     fn function(&mut self, d: &'a FnDecl) {
+        let mut env = self.params(d);
+        self.assume_requires(d, &mut env);
+        self.site = Site::Body;
+        if d.is_obligation() {
+            // A spec obligation: nothing to prove about a body. Its clauses
+            // must still be well defined for every result, each assuming the
+            // ones before it, as run-time checks evaluate them in order.
+            let result = self.fresh_val(&Ty::from_type(&d.ret), "result");
+            env.push(("result".into(), result));
+            for (index, c) in d.spec.ensures.iter().enumerate() {
+                self.site = Site::Ensures(index);
+                if let V::T(t) = self.eval(&c.expr, &mut env) {
+                    self.facts.push(t);
+                }
+            }
+            return;
+        }
+        let result = self.eval_seq(&d.body, &mut env);
+        env.push(("result".into(), result));
+        for (index, c) in d.spec.ensures.iter().enumerate() {
+            self.site = Site::Ensures(index);
+            let g = self.eval(&c.expr, &mut env);
+            self.require_value(VcKind::Ensures { index }, Origin::of(&c.expr), g);
+        }
+    }
+
+    /// Declares the parameters, with their ranges as facts.
+    fn params(&mut self, d: &FnDecl) -> Env<'a> {
         let mut env: Env<'a> = Vec::new();
         for p in &d.params {
             let t = Ty::from_type(&p.ty);
@@ -399,19 +461,15 @@ impl<'a> Exec<'a> {
             };
             env.push((p.name.clone(), v));
         }
+        env
+    }
+
+    fn assume_requires(&mut self, d: &'a FnDecl, env: &mut Env<'a>) {
         for (index, c) in d.spec.requires.iter().enumerate() {
             self.site = Site::Requires(index);
-            if let V::T(t) = self.eval(&c.expr, &mut env) {
+            if let V::T(t) = self.eval(&c.expr, env) {
                 self.facts.push(t);
             }
-        }
-        self.site = Site::Body;
-        let result = self.eval_seq(&d.body, &mut env);
-        env.push(("result".into(), result));
-        for (index, c) in d.spec.ensures.iter().enumerate() {
-            self.site = Site::Ensures(index);
-            let g = self.eval(&c.expr, &mut env);
-            self.require_value(VcKind::Ensures { index }, Origin::of(&c.expr), g);
         }
     }
 

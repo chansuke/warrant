@@ -187,9 +187,10 @@ impl Infer<'_> {
             let t = self.infer(&c.expr, &mut env)?;
             self.expect(&Ty::Bool, &t, c.expr.at, "a :requires clause must be Bool")?;
         }
-        let body_ty = self.infer_seq(&d.body, &mut env)?;
-        let last = d.body.last().expect("lower rejects empty bodies");
-        self.expect(&ret, &body_ty, last.at, &format!("{} returns the wrong type", d.name))?;
+        if let Some(last) = d.body.last() {
+            let body_ty = self.infer_seq(&d.body, &mut env)?;
+            self.expect(&ret, &body_ty, last.at, &format!("{} returns the wrong type", d.name))?;
+        }
         env.push(("result".into(), ret));
         for c in &d.spec.ensures {
             let t = self.infer(&c.expr, &mut env)?;

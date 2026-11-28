@@ -17,7 +17,7 @@ use warrant::sexp::{self, quote_str, Sexp, SpanTree};
 use warrant::solver::Z3;
 use warrant::types::TypeInfo;
 use warrant::verify::VcResult;
-use warrant::{effects, specdiff, types, vc, verify, wisp};
+use warrant::{effects, spec, specdiff, types, vc, verify, wisp};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -44,7 +44,8 @@ fn report_panics_as_internal_errors() {
 const USAGE: &str = "usage: warrant <command> FILE [options]
   run   FILE [--report] [--contracts auto|runtime|off] [--no-typecheck] [--threads N]
                                                  run (defn main [] ...)
-  check FILE                                     parse, load, type-check, prove contracts with z3
+  check FILE                                     parse, load, type-check, prove contracts with z3;
+                                                 FILE ending in .spec.wrt or .spec.wisp is checked as a spec
   fmt   FILE [--to wisp|sexp]                    convert between canonical S-expr and the Wisp view
   bench FILE [-n N] [--contracts auto|runtime|off] [--no-typecheck] [--threads N] [--scaling]
                                                  time main N times; enforce (:budget (wall-ms N)) on main
@@ -162,8 +163,10 @@ fn read_forms(path: &str) -> Result<Source, i32> {
     }
 }
 
-fn load(src: &Source) -> Result<Module, i32> {
-    ast::lower(&src.forms, &src.spans).map_err(|d| {
+/// `spec`: read a spec file, whose `defn`s may lack a body (D33).
+fn load(src: &Source, spec: bool) -> Result<Module, i32> {
+    let lower = if spec { ast::lower_spec } else { ast::lower };
+    lower(&src.forms, &src.spans).map_err(|d| {
         println!("{}", d.to_sexp());
         d.kind.exit_code()
     })
@@ -220,6 +223,12 @@ impl Prover {
         let t = Instant::now();
         let results = verify::discharge(vc::generate(m, info), z3, self.cache.as_ref(), self.jobs);
         Some((results, t.elapsed().as_nanos()))
+    }
+
+    /// The `vacuous` VCs of a spec's obligations (`vc::vacuity`).
+    fn vacuity(&self, m: &Module, info: &TypeInfo) -> Option<Vec<VcResult>> {
+        let z3 = self.z3.as_ref()?;
+        Some(verify::discharge(vc::vacuity(m, info), z3, self.cache.as_ref(), self.jobs))
     }
 }
 
@@ -279,6 +288,9 @@ fn prepare(m: &Module, opts: &[String]) -> Result<Prepared, i32> {
 
 /// `:level` for one function, with a per-clause breakdown when it has clauses.
 fn level_sexp(levels: Option<&ClauseLevels>, f: usize, d: &ast::FnDecl) -> String {
+    if d.is_obligation() {
+        return ":level obligation".into();
+    }
     if d.spec.requires.is_empty() && d.spec.ensures.is_empty() {
         return ":level unspecified".into();
     }
@@ -290,6 +302,7 @@ fn level_sexp(levels: Option<&ClauseLevels>, f: usize, d: &ast::FnDecl) -> Strin
 }
 
 fn check(path: &str, src: &Source, m: &Module, opts: &[String]) -> i32 {
+    let is_spec = spec::is_spec_path(path);
     let view = wisp::print_all(&src.forms);
     let roundtrip_ok = matches!(wisp::parse(&view), Ok(back) if back == src.forms);
     let t = Instant::now();
@@ -339,9 +352,32 @@ fn check(path: &str, src: &Source, m: &Module, opts: &[String]) -> i32 {
             s += &verify::summary_sexp(results, *ns);
         }
     }
+    let fine = roundtrip_ok && type_errors.is_empty() && effect_errors.is_empty();
+    if is_spec {
+        let mut issues = spec::structure(m);
+        if let Ok(info) = &typed {
+            let vacuity = prover.vacuity(m, info);
+            let vcs = proved.as_ref().map(|(r, _)| r.as_slice()).zip(vacuity.as_deref());
+            issues.extend(spec::proofs(m, vcs));
+        }
+        s += &format!("\n  (spec :status {}", if issues.is_empty() && fine { "ok" } else { "invalid" });
+        if !issues.is_empty() {
+            s += " :issues (";
+            for d in &issues {
+                s += &format!("\n    {}", d.to_sexp());
+            }
+            s += ")";
+        }
+        s += ")";
+        // Every defect of a spec is the human's to fix: exit 2 (D37).
+        let ok = fine && issues.is_empty();
+        s += ")";
+        println!("{}", s);
+        return if ok { 0 } else { ErrorKind::Spec.exit_code() };
+    }
     s += ")";
     println!("{}", s);
-    if roundtrip_ok && type_errors.is_empty() && effect_errors.is_empty() && !vcs_failed {
+    if fine && !vcs_failed {
         0
     } else {
         1
@@ -517,7 +553,7 @@ impl Runs {
 fn spec_diff(old_path: &str, new_path: &str, opts: &[String]) -> i32 {
     let mut modules = Vec::new();
     for path in [old_path, new_path] {
-        match read_forms(path).and_then(|src| load(&src)) {
+        match read_forms(path).and_then(|src| load(&src, false)) {
             Ok(m) => modules.push(m),
             Err(c) => return c,
         }
@@ -572,7 +608,7 @@ fn real_main(args: Vec<String>) -> i32 {
         }
         return 0;
     }
-    let m = match load(&src) {
+    let m = match load(&src, cmd == "check" && spec::is_spec_path(path)) {
         Ok(m) => m,
         Err(c) => return c,
     };

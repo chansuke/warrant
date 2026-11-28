@@ -309,7 +309,7 @@ fn forked_arguments_count_in_self_time() {
 fn exit_class(kind: &str) -> i32 {
     match kind {
         "type" | "effect" | "contract" | "overflow" | "div-zero" | "bounds" | "arity" | "unbound" | "stack" | "alloc" => 1,
-        "parse" | "syntax" | "load" | "io" | "usage" => 2,
+        "parse" | "syntax" | "load" | "io" | "usage" | "spec" => 2,
         "internal" => 101,
         other => panic!("kind {} has no exit class; add it to exit_class", other),
     }
@@ -331,6 +331,8 @@ fn every_error_kind_prints_one_sexp_and_exits_with_its_class() {
         ("syntax", "(defn main 1)\n", &[]),
         ("load", "(defn main [] -> i64 1)\n(defn main [] -> i64 2)\n", &[]),
         ("load", "(defn f [] -> i64 1)\n", &[]),
+        ("load", "(defn sorted? [xs : (Vec i64)] -> Bool true)\n(defn main [] -> Bool (sorted? [3 1 2]))\n", &[]),
+        ("load", "(defn if [] -> i64 1)\n(defn main [] -> i64 1)\n", &[]),
         ("type", ILL_TYPED, &[]),
         ("type", "(defn main [] -> Int 1)\n", &[]),
         ("unbound", "(defn main [] -> i64 y)\n", &[]),
@@ -467,4 +469,98 @@ fn an_option_value_is_not_read_as_a_flag() {
     let o = warrant(&["run", "examples/msort.wrt", "--cache-dir", "--report", "--threads", "--report", "--contracts", "off"]);
     assert_eq!(o.code, 2, "{}", o.stdout);
     assert!(o.stdout.starts_with("(error :kind usage :msg \"--threads must be a positive integer\")"), "{}", o.stdout);
+}
+
+const SPEC_OBLIGATION: &str = "(defn f [x : i64] -> i64 (:effects []) (:requires (> x 0)) (:ensures (> result x)))\n";
+const SPEC_HARNESS: &str = "(defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) (f 1))\n";
+
+/// `check` on a spec file: its `(spec ...)` line and exit code.
+fn check_spec(name: &str, src: &str) -> Out {
+    warrant(&["check", &source(name, src), "--no-cache"])
+}
+
+#[test]
+fn the_msort_spec_is_valid_and_its_obligation_has_no_level() {
+    if !have_z3() {
+        return;
+    }
+    let o = warrant(&["check", "examples/msort.spec.wrt", "--no-cache"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(o.stdout.contains("(msort :effects [] :inferred [] :requires 0 :ensures 3 :level obligation)"), "{}", o.stdout);
+    assert!(o.stdout.contains("(spec :status ok))"), "{}", o.stdout);
+    assert!(o.stdout.contains(":failed 0 :unknown 0 :unsupported 0"), "{}", o.stdout);
+}
+
+#[test]
+fn a_spec_roundtrips_through_wisp_and_stays_valid() {
+    if !have_z3() {
+        return;
+    }
+    let view = warrant(&["fmt", "examples/msort.spec.wrt"]);
+    assert_eq!(view.code, 0, "{}", view.stdout);
+    let wisp = source("roundtrip.spec.wisp", &view.stdout);
+    let o = warrant(&["check", &wisp, "--no-cache"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(o.stdout.contains("(roundtrip ok)") && o.stdout.contains("(spec :status ok))"), "{}", o.stdout);
+    let back = warrant(&["fmt", &wisp]);
+    let canonical = warrant(&["fmt", "examples/msort.spec.wrt", "--to", "sexp"]);
+    assert_eq!(back.stdout, canonical.stdout);
+}
+
+#[test]
+fn defects_of_a_spec_exit_2_and_name_the_problem() {
+    let cases: &[(&str, String, &str)] = &[
+        ("no-harness", SPEC_OBLIGATION.to_string(), "a spec needs a harness"),
+        (
+            "empty-budget",
+            format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS.replace("(:budget (wall-ms 10))", "(:budget)")),
+            "needs (:budget (wall-ms N))",
+        ),
+        ("ill-typed", format!("{}{}", SPEC_OBLIGATION.replace("(> result x)", "(+ result x)"), SPEC_HARNESS), ":kind type"),
+        (
+            "contract-calls-obligation",
+            format!("{}(defn g [] -> i64 (:effects []) (:ensures (= result (f 1))))\n{}", SPEC_OBLIGATION, SPEC_HARNESS),
+            "refers to f, which the implementation writes",
+        ),
+    ];
+    for (name, src, want) in cases {
+        let o = check_spec(&format!("{}.spec.wrt", name), src);
+        assert_eq!(o.code, 2, "{}: {}", name, o.stdout);
+        assert!(o.stdout.contains("(spec :status invalid"), "{}: {}", name, o.stdout);
+        assert!(o.stdout.contains(want), "{}: {}", name, o.stdout);
+    }
+}
+
+#[test]
+fn a_spec_needs_satisfiable_requires_and_well_defined_contracts() {
+    if !have_z3() {
+        return;
+    }
+    let unsat = SPEC_OBLIGATION.replace("(> x 0)", "(> x 0) (< x 0)");
+    let o = check_spec("unsat.spec.wrt", &format!("{}{}", unsat, SPEC_HARNESS.replace("(f 1)", "1")));
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert!(o.stdout.contains("the requires of f admit no input: no input satisfies them"), "{}", o.stdout);
+
+    let partial = "(defn h [xs : (Vec i64)] -> i64 (:effects []) (:ensures (= result (get xs 0))))\n";
+    let o = check_spec("partial.spec.wrt", &format!("{}{}", partial, SPEC_HARNESS.replace("(f 1)", "(h [1])")));
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert!(o.stdout.contains("bounds VC of h is failed"), "{}", o.stdout);
+}
+
+#[test]
+fn a_spec_is_invalid_without_z3() {
+    let path = source("no-z3.spec.wrt", &format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS));
+    let o = Command::new(env!("CARGO_BIN_EXE_warrant")).args(["check", &path, "--no-cache"]).env("PATH", "").output().expect("run warrant");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout);
+    assert!(stdout.contains("z3 not found on PATH; a spec is valid only once its VCs are proved"), "{}", stdout);
+}
+
+#[test]
+fn run_and_bench_refuse_a_spec_file() {
+    for cmd in ["run", "bench"] {
+        let o = warrant(&[cmd, "examples/msort.spec.wrt"]);
+        assert_eq!(o.code, 2, "{}: {}", cmd, o.stdout);
+        assert!(o.stdout.contains("defn msort has no body"), "{}: {}", cmd, o.stdout);
+    }
 }

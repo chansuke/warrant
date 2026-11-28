@@ -70,6 +70,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 | D38 | 予算の計測の手順: 判定するマシン1台、全コア、ウォームアップ1回と 10 回の median。計測の前後のロードアベレージ（1分値）がコア数の 1/4 以下なら有効、無効なら 30 秒待って3回まで測り直し、取れなければ終了コード 4（§7） | M2 の計測では、ほかの作業の負荷で数値が揺れた。揺れた計測で合否を決めない。2026-11-28 ユーザー承認 |
 | D39 | 信頼の境界: エージェントが書けるのは実装ファイルだけ。判定はベースのコミットからビルドした `warrant` と仕様で行い、`conform` は既定で証明キャッシュを使わない（`--cache-dir` で判定専用のものを明示したときだけ使う）。GitHub の認証はエージェントに渡さない。マージの根拠は M3-4 で保護したワークフローの判定だけ（§8） | 同じユーザーで動くエージェントは、仕様、ツール、D23 のユーザーのキャッシュを書き換えられる。手元の分離は誤りを防ぐもので、悪意は防げない。2026-11-28 ユーザー承認 |
 | D40 | 最初の仕様は `examples/msort.spec.wrt`: `msort` の契約（sorted?、perm?、長さ）と、`(gen 100000 42)` を並べ替えて先頭 10 個を返すハーネス、予算 `(wall-ms 400)`（§3） | このマシン（24 コア）で n=100000 の median は 196.7 ms で、その約2倍。n=2000 は 4.6 ms で並列化の退行が見えない。2026-11-28 ユーザー承認 |
+| D41 | 組み込み関数と特殊形式（`if` `let` `fn` `do` `and` `or`）の名前は `defn` できない。`ast::lower` がロードの誤り（終了コード 2）にする | それまでは `(defn sorted? ...)` が組み込みを置き換え、`(sorted? [3 1 2])` が `true` を返せた。承認した仕様の式の意味を実装が変えられる。`conform` だけでなく、すべてのコマンドで同じ扱いにする。2026-11-28 ユーザー承認 |
 
 ## 4. 言語
 
@@ -88,6 +89,8 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 - `print` だけがエフェクト `io` を持つ。エフェクト検査は**推移的**（呼び出し元すべての宣言を確認）
 - M1 から、エフェクトは実行前にも検査する。関数ごとに呼び出しグラフの不動点で推論し、宣言がそれを含まなければ `(error :kind effect :at ... :msg "... via (log print)")`。宣言のない関数は `check` に `:effects undeclared :inferred [...]` と出る。静的に呼び出し先が分からない関数値（注釈のないラムダ引数など）は `io` を持つと見なす
 - M0 では型を構文として解析するだけだった。M1 から静的に検査する（`types.rs`）
+- 組み込み関数と特殊形式の名前は `defn` できない（D41。ロードの誤り）
+- 仕様ファイル（`X.spec.wrt` / `X.spec.wisp`、D33）では、本体のない `defn` を書ける。実装が書く義務で、シグネチャと `:effects`（必須）`:requires` `:ensures` だけを持つ。本体のある `defn` は人間が書く固定のコードで、`main` がハーネス（`(:budget (wall-ms N))` が必須）。仕様の契約の式は、組み込みと固定のコードだけを呼べる。`run` / `bench` は仕様ファイルを `defn f has no body` で拒否する
 - M1 から: `defn` の引数と戻り値の型注釈は必須（`ast::lower` が拒否する）。型は `i64` `Bool` `Str` `(Vec T)` `(Fn [T ...] R)` `(Fn [T ...] R :effects [io])`。未定義シンボルは実行前に `:kind unbound :at (line L col C)` で報告する
 
 ### Wisp 表示の規則
@@ -114,6 +117,8 @@ warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
 
 `check` は型検査が通れば VC を生成して Z3 で証明する。出力は `(smt :status ok|failed :vcs N :proved P :failed F :unknown U :unsupported X :ms T :issues (...))` で、証明できなかった VC を `(vc :fn F :kind K :at (line L col C) :status failed :counterexample (xs [...]))` の形で列挙する。VC は `--jobs` 個（既定は論理コア数）の z3 を並列に動かして解く。結果は VC ごとにユーザーのキャッシュディレクトリ（既定 `~/.cache/warrant/proofs`、D23）にキャッシュし、`:cached C` と、今回ソルバにかけた関数 `:reproved (...)`、遅い順の3件 `:slowest ((fn kind ms) ...)` を出す。VC が1つでも failed なら終了コード 1。unknown（タイムアウト、既定 2 秒）と unsupported（入れ子のベクタなど）は失敗にしない。z3 が無ければ `(smt :status unavailable ...)`。再帰する関数は `:termination assumed`（停止性は証明しない）
 
+`check` は `.spec.wrt` / `.spec.wisp` のファイルを仕様ファイルとして読み（M3-1）、最後に `(spec :status ok|invalid :issues (...))` を出す。ハーネスと予算、義務の `:effects`、契約の式が呼ぶ関数を調べ、仕様の VC がすべて proved であること（unknown、unsupported、z3 がないことも誤り）と、義務の `requires` を満たす入力があること（`vacuous` の VC が反例を持つ）を確かめる。義務の関数は `:level obligation`。仕様ファイルの誤りは人間が直すもので、どれも `:kind spec`、終了コード 2
+
 `run` と `bench` の既定は `--contracts auto`。実行前に VC を証明し（キャッシュ経由）、証明できた節は実行時に検査しない。`ensures` の節は、節そのものと節の式の境界・オーバーフローの VC がすべて proved なら省く。`requires` の節は、すべての呼び出し箇所で VC が proved なら省く。値として渡される関数と `main` の `requires` は常に検査する。`--no-contracts` は `--contracts off` と同じ。出力は `(contracts auto :checked 2 :erased 12 :verify-ms 1.3)`。`check` の関数ごとの行は `:level proved|runtime-checked|unspecified :clauses (requires [...] ensures [...])`
 
 `spec-diff` は2つの版を節ごとに比べる（M1-7）。`:ensures` の削除・変更、`:requires` の追加・変更、`:effects` の拡大・削除、`:budget` の緩和・削除、型シグネチャの変更、関数の削除を `:verdict weakened` とし、1つでもあれば終了コード 1。本体だけの変更は `(impl (f :body changed))` に別に出す（エージェントだけでマージしてよい範囲）。z3 があれば、ensures / requires の変更について「古い requires ⇒ 新しい requires」と「古い requires ∧ 新しい ensures ⇒ 古い ensures」を証明し、示せた変更は `refined` として弱体化から外す（`--no-smt` で省略）
@@ -122,7 +127,7 @@ warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
 
 `run` と `bench` は実行前に型検査とエフェクト検査を行い、エラーがあれば実行せず終了コード 1 で終わる。`--no-typecheck` で省略できるのは型検査だけで、エフェクト検査は省略できない（D20）。未定義シンボルと型注釈の欠落はロードの段階で拒否され、終了コード 2
 
-エラーの kind: `parse syntax load unbound type arity bounds overflow div-zero contract effect stack io usage`
+エラーの kind: `parse syntax load unbound type arity bounds overflow div-zero contract effect stack io usage spec`
 
 ## 6. M0 のベースライン計測
 

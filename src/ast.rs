@@ -138,6 +138,12 @@ pub struct Module {
 }
 
 impl FnDecl {
+    /// A `defn` without a body: in a spec file, a function the implementation
+    /// must define (D33). `lower` never makes one.
+    pub fn is_obligation(&self) -> bool {
+        self.body.is_empty()
+    }
+
     /// Body and clauses.
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
         self.spec.requires.iter().chain(&self.spec.ensures).map(|c| &c.expr).chain(&self.body)
@@ -199,7 +205,21 @@ fn sym(e: &Sexp) -> Option<&str> {
     }
 }
 
+/// Special forms. Like builtins, a `defn` may not take their names (D41).
+pub const SPECIAL_FORMS: &[&str] = &["if", "let", "fn", "do", "and", "or"];
+
+/// Lowers a program. Every `defn` needs a body.
 pub fn lower(forms: &[Sexp], spans: &[SpanTree]) -> R<Module> {
+    lower_with(forms, spans, false)
+}
+
+/// Lowers a spec file (D33): a `defn` without a body is an obligation the
+/// implementation must meet.
+pub fn lower_spec(forms: &[Sexp], spans: &[SpanTree]) -> R<Module> {
+    lower_with(forms, spans, true)
+}
+
+fn lower_with(forms: &[Sexp], spans: &[SpanTree], obligations: bool) -> R<Module> {
     let mut index = HashMap::new();
     for (f, sp) in forms.iter().zip(spans) {
         let Sexp::List(items) = f else { return Err(syntax(sp.at, format!("top-level form must be (defn ...), got `{}`", flat(f)))) };
@@ -207,11 +227,14 @@ pub fn lower(forms: &[Sexp], spans: &[SpanTree]) -> R<Module> {
             return Err(syntax(sp.at, format!("top-level form must be (defn ...), got `{}`", flat(f))));
         }
         let Some(Sexp::Sym(name)) = items.get(1) else { return Err(syntax(sp.at, "defn needs a name")) };
+        if Builtin::from_name(name).is_some() || SPECIAL_FORMS.contains(&name.as_str()) {
+            return Err(Diag::new(ErrorKind::Load, sp.kids[1].at, format!("{} is a builtin name; give the function another name", name)));
+        }
         if index.insert(name.clone(), index.len()).is_some() {
             return Err(Diag::new(ErrorKind::Load, sp.kids[1].at, format!("duplicate definition of {}", name)));
         }
     }
-    let mut lw = Lowerer { globals: &index, next_id: 0, scope: Vec::new() };
+    let mut lw = Lowerer { globals: &index, next_id: 0, scope: Vec::new(), obligations };
     let mut fns = Vec::with_capacity(forms.len());
     for (f, sp) in forms.iter().zip(spans) {
         fns.push(lw.defn(f, sp)?);
@@ -224,6 +247,8 @@ struct Lowerer<'m> {
     globals: &'m HashMap<String, FnIdx>,
     next_id: ExprId,
     scope: Vec<String>,
+    /// Whether a `defn` may have no body (a spec file).
+    obligations: bool,
 }
 
 impl Lowerer<'_> {
@@ -258,7 +283,7 @@ impl Lowerer<'_> {
                 }
             }
         }
-        if body.is_empty() {
+        if body.is_empty() && !self.obligations {
             return Err(syntax(sp.at, format!("defn {} has no body", name)));
         }
         Ok(FnDecl { name, at: sp.at, params, ret, spec, body, body_src, source: form.clone() })

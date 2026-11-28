@@ -112,8 +112,13 @@ impl Walker<'_> {
         for e in &d.body {
             union(&mut fx, self.eval(e));
         }
-        if let Type::Fn(_, _, allowed) = &d.ret {
-            let last = d.body.last().expect("lower rejects empty bodies");
+        if d.is_obligation() {
+            // No body to infer from: callers get what the spec declares.
+            if let Some(effs) = &d.spec.effects {
+                union(&mut fx, declared(effs, d.at, &d.name));
+            }
+        }
+        if let (Type::Fn(_, _, allowed), Some(last)) = (&d.ret, d.body.last()) {
             let lat = self.latent(last);
             self.require_within(&lat, allowed, last.at, &format!("{} returns a function", d.name));
         }

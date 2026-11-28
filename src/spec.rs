@@ -1,0 +1,153 @@
+//! Spec files (M3-1, D33-D35). A spec file `X.spec.wrt` holds the
+//! obligations an implementation must meet (a `defn` without a body) and the
+//! fixed code a human wrote (a `defn` with a body: the harness `main` and the
+//! functions that build its input).
+//!
+//! These checks find defects of the spec itself, which a human fixes, so
+//! each one is a `spec` error (exit 2), not a failure of a program.
+
+use crate::ast::{Expr, ExprKind, FnDecl, Module};
+use crate::diag::{Diag, ErrorKind};
+use crate::verify::{Status, VcResult};
+
+/// Whether `path` names a spec file: `.spec.wrt`, or `.spec.wisp` for the
+/// Wisp view.
+pub fn is_spec_path(path: &str) -> bool {
+    path.ends_with(".spec.wrt") || path.ends_with(".spec.wisp")
+}
+
+fn spec_error(at: crate::sexp::Pos, msg: impl Into<String>) -> Diag {
+    Diag::new(ErrorKind::Spec, at, msg)
+}
+
+/// Checks that need no solver: the harness, the budgets, declared effects,
+/// and what the contracts may call.
+pub fn structure(m: &Module) -> Vec<Diag> {
+    let mut out = Vec::new();
+    let Some(first) = m.fns.first() else { return out };
+    if !m.fns.iter().any(FnDecl::is_obligation) {
+        out.push(spec_error(first.at, "a spec needs a defn without a body for the implementation to write"));
+    }
+    match m.get("main") {
+        None => out.push(spec_error(first.at, "a spec needs a harness: (defn main [] -> T (:budget (wall-ms N)) BODY)")),
+        Some(h) if h.is_obligation() => out.push(spec_error(h.at, "the harness main needs a body")),
+        Some(h) if !h.params.is_empty() => out.push(spec_error(h.at, "the harness main takes no parameters")),
+        Some(h) => match h.spec.budget.as_ref().and_then(|b| b.wall_ms) {
+            Some(ms) if ms > 0.0 => {}
+            Some(_) => out.push(spec_error(h.at, "the harness budget (wall-ms N) needs N > 0")),
+            None => out.push(spec_error(h.at, "the harness main needs (:budget (wall-ms N))")),
+        },
+    }
+    for d in &m.fns {
+        if d.name != "main" && d.spec.budget.is_some() {
+            out.push(spec_error(d.at, format!("only the harness main has a budget, not {}", d.name)));
+        }
+        if d.is_obligation() && d.spec.effects.is_none() {
+            out.push(spec_error(d.at, format!("{} needs (:effects [...])", d.name)));
+        }
+        let clauses = d.spec.requires.iter().chain(&d.spec.ensures);
+        for c in clauses {
+            for e in globals(&c.expr) {
+                let ExprKind::Global(i) = e.kind else { continue };
+                let callee = &m.fns[i];
+                if callee.is_obligation() {
+                    out.push(spec_error(
+                        e.at,
+                        format!(
+                            "a contract of {} refers to {}, which the implementation writes; contracts may use builtins and fixed code only",
+                            d.name, callee.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn globals(e: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        if matches!(x.kind, ExprKind::Global(_)) {
+            out.push(x);
+        }
+        stack.extend(x.children());
+    }
+    out
+}
+
+/// Checks that need the solver. Every VC of the spec (the fixed code and the
+/// well-definedness of every contract) must be proved, and the requires of
+/// each obligation must admit an input. `None` means no solver ran.
+pub fn proofs(m: &Module, vcs: Option<(&[VcResult], &[VcResult])>) -> Vec<Diag> {
+    let Some((vcs, vacuity)) = vcs else {
+        let at = m.fns.first().map(|d| d.at);
+        return vec![Diag { kind: ErrorKind::Spec, at, msg: "z3 not found on PATH; a spec is valid only once its VCs are proved".into() }];
+    };
+    let mut out = Vec::new();
+    for r in vcs {
+        let status = match &r.status {
+            Status::Proved => continue,
+            Status::Failed { .. } => "failed",
+            Status::Unknown { .. } => "unknown",
+            Status::Unsupported { .. } => "unsupported",
+        };
+        out.push(spec_error(r.ob.at, format!("{} VC of {} is {}; a spec needs every VC proved", r.ob.kind.name(), r.ob.fn_name, status)));
+    }
+    for r in vacuity {
+        let why = match &r.status {
+            Status::Failed { .. } => continue,
+            Status::Proved => "no input satisfies them",
+            Status::Unknown { .. } | Status::Unsupported { .. } => "z3 found no input that satisfies them",
+        };
+        out.push(spec_error(r.ob.at, format!("the requires of {} admit no input: {}", r.ob.fn_name, why)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::lower_spec;
+    use crate::sexp::parse_all_spanned;
+
+    fn structure_of(src: &str) -> Vec<String> {
+        let (f, s) = parse_all_spanned(src).expect("parses");
+        let m = lower_spec(&f, &s).expect("lowers");
+        structure(&m).into_iter().map(|d| d.msg).collect()
+    }
+
+    const OBLIGATION: &str = "(defn f [x : i64] -> i64 (:effects []) (:ensures (> result x)))";
+    const HARNESS: &str = "(defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) (f 1))";
+
+    #[test]
+    fn a_spec_with_an_obligation_and_a_harness_is_well_formed() {
+        assert_eq!(structure_of(&format!("{} {}", OBLIGATION, HARNESS)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_spec_needs_a_harness_with_a_positive_budget() {
+        assert!(structure_of(OBLIGATION)[0].contains("needs a harness"));
+        let empty = HARNESS.replace("(:budget (wall-ms 10))", "(:budget)");
+        assert!(structure_of(&format!("{} {}", OBLIGATION, empty))[0].contains("needs (:budget (wall-ms N))"));
+        let zero = HARNESS.replace("10", "0");
+        assert!(structure_of(&format!("{} {}", OBLIGATION, zero))[0].contains("N > 0"));
+    }
+
+    #[test]
+    fn a_spec_needs_an_obligation_with_declared_effects() {
+        let fixed_only = "(defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) 1)";
+        assert!(structure_of(fixed_only)[0].contains("without a body"));
+        let undeclared = OBLIGATION.replace("(:effects []) ", "");
+        assert!(structure_of(&format!("{} {}", undeclared, HARNESS))[0].contains("needs (:effects"));
+    }
+
+    #[test]
+    fn a_contract_may_not_refer_to_an_obligation() {
+        let g = "(defn g [x : i64] -> i64 (:effects []) (:ensures (= result (f x))))";
+        let found = structure_of(&format!("{} {} {}", OBLIGATION, g, HARNESS));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("refers to f"), "{:?}", found);
+    }
+}
