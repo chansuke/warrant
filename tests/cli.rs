@@ -511,6 +511,7 @@ fn a_spec_roundtrips_through_wisp_and_stays_valid() {
 fn defects_of_a_spec_exit_2_and_name_the_problem() {
     let cases: &[(&str, String, &str)] = &[
         ("no-harness", SPEC_OBLIGATION.to_string(), "a spec needs a harness"),
+        ("empty", String::new(), "an empty spec"),
         (
             "empty-budget",
             format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS.replace("(:budget (wall-ms 10))", "(:budget)")),
@@ -520,7 +521,7 @@ fn defects_of_a_spec_exit_2_and_name_the_problem() {
         (
             "contract-calls-obligation",
             format!("{}(defn g [] -> i64 (:effects []) (:ensures (= result (f 1))))\n{}", SPEC_OBLIGATION, SPEC_HARNESS),
-            "refers to f, which the implementation writes",
+            "reaches f via (f), which the implementation writes",
         ),
     ];
     for (name, src, want) in cases {
@@ -539,7 +540,19 @@ fn a_spec_needs_satisfiable_requires_and_well_defined_contracts() {
     let unsat = SPEC_OBLIGATION.replace("(> x 0)", "(> x 0) (< x 0)");
     let o = check_spec("unsat.spec.wrt", &format!("{}{}", unsat, SPEC_HARNESS.replace("(f 1)", "1")));
     assert_eq!(o.code, 2, "{}", o.stdout);
-    assert!(o.stdout.contains("the requires of f admit no input: no input satisfies them"), "{}", o.stdout);
+    assert!(o.stdout.contains("the requires of f admit no input"), "{}", o.stdout);
+
+    // A model is a witness only if the encoding computed the requires
+    // exactly: perm? needs its definitions, and a call to fixed code is only
+    // approximated by its contract.
+    let perm = "(defn f [] -> i64 (:effects []) (:requires (not (perm? [1] [1]))))\n";
+    let o = check_spec("unsat-perm.spec.wrt", &format!("{}{}", perm, SPEC_HARNESS.replace("(f 1)", "1")));
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert!(o.stdout.contains("the requires of f admit no input"), "{}", o.stdout);
+    let never = "(defn never [] -> Bool (:effects []) false)\n(defn f [] -> i64 (:effects []) (:requires (never)))\n";
+    let o = check_spec("unsat-call.spec.wrt", &format!("{}{}", never, SPEC_HARNESS.replace("(f 1)", "1")));
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert!(o.stdout.contains("only approximates, so a model is not a witness"), "{}", o.stdout);
 
     let partial = "(defn h [xs : (Vec i64)] -> i64 (:effects []) (:ensures (= result (get xs 0))))\n";
     let o = check_spec("partial.spec.wrt", &format!("{}{}", partial, SPEC_HARNESS.replace("(f 1)", "(h [1])")));

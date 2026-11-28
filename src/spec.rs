@@ -24,7 +24,9 @@ fn spec_error(at: crate::sexp::Pos, msg: impl Into<String>) -> Diag {
 /// and what the contracts may call.
 pub fn structure(m: &Module) -> Vec<Diag> {
     let mut out = Vec::new();
-    let Some(first) = m.fns.first() else { return out };
+    let Some(first) = m.fns.first() else {
+        return vec![Diag { kind: ErrorKind::Spec, at: None, msg: "an empty spec: it needs an obligation and a harness main".into() }];
+    };
     if !m.fns.iter().any(FnDecl::is_obligation) {
         out.push(spec_error(first.at, "a spec needs a defn without a body for the implementation to write"));
     }
@@ -32,6 +34,9 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         None => out.push(spec_error(first.at, "a spec needs a harness: (defn main [] -> T (:budget (wall-ms N)) BODY)")),
         Some(h) if h.is_obligation() => out.push(spec_error(h.at, "the harness main needs a body")),
         Some(h) if !h.params.is_empty() => out.push(spec_error(h.at, "the harness main takes no parameters")),
+        // Nothing calls main but the runtime, so its requires could only be
+        // checked at run time, and conform proves every clause.
+        Some(h) if !h.spec.requires.is_empty() => out.push(spec_error(h.at, "the harness main may not have requires")),
         Some(h) => match h.spec.budget.as_ref().and_then(|b| b.wall_ms) {
             Some(ms) if ms > 0.0 => {}
             Some(_) => out.push(spec_error(h.at, "the harness budget (wall-ms N) needs N > 0")),
@@ -49,13 +54,14 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         for c in clauses {
             for e in globals(&c.expr) {
                 let ExprKind::Global(i) = e.kind else { continue };
-                let callee = &m.fns[i];
-                if callee.is_obligation() {
+                if let Some(path) = reaches_obligation(m, i) {
                     out.push(spec_error(
                         e.at,
                         format!(
-                            "a contract of {} refers to {}, which the implementation writes; contracts may use builtins and fixed code only",
-                            d.name, callee.name
+                            "a contract of {} reaches {} via ({}), which the implementation writes; contracts may use builtins and fixed code only",
+                            d.name,
+                            path.last().expect("a path ends at the obligation"),
+                            path.join(" ")
                         ),
                     ));
                 }
@@ -63,6 +69,34 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         }
     }
     out
+}
+
+/// The shortest chain of references from `start` to an obligation, through
+/// fixed code (bodies and contracts), or `None`.
+fn reaches_obligation(m: &Module, start: usize) -> Option<Vec<String>> {
+    let mut prev: Vec<Option<usize>> = vec![None; m.fns.len()];
+    let mut seen = vec![false; m.fns.len()];
+    let mut queue = std::collections::VecDeque::from([start]);
+    seen[start] = true;
+    while let Some(i) = queue.pop_front() {
+        if m.fns[i].is_obligation() {
+            let mut path = vec![m.fns[i].name.clone()];
+            let mut at = i;
+            while let Some(p) = prev[at] {
+                path.push(m.fns[p].name.clone());
+                at = p;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for j in m.fns[i].callees() {
+            if !std::mem::replace(&mut seen[j], true) {
+                prev[j] = Some(i);
+                queue.push_back(j);
+            }
+        }
+    }
+    None
 }
 
 fn globals(e: &Expr) -> Vec<&Expr> {
@@ -96,12 +130,15 @@ pub fn proofs(m: &Module, vcs: Option<(&[VcResult], &[VcResult])>) -> Vec<Diag> 
         out.push(spec_error(r.ob.at, format!("{} VC of {} is {}; a spec needs every VC proved", r.ob.kind.name(), r.ob.fn_name, status)));
     }
     for r in vacuity {
-        let why = match &r.status {
+        let msg = match &r.status {
             Status::Failed { .. } => continue,
-            Status::Proved => "no input satisfies them",
-            Status::Unknown { .. } | Status::Unsupported { .. } => "z3 found no input that satisfies them",
+            Status::Proved => format!("the requires of {} admit no input", r.ob.fn_name),
+            Status::Unknown { reason } => {
+                format!("cannot show an input satisfies the requires of {}: z3 says unknown ({})", r.ob.fn_name, reason)
+            }
+            Status::Unsupported { reason } => format!("cannot show an input satisfies the requires of {}: {}", r.ob.fn_name, reason),
         };
-        out.push(spec_error(r.ob.at, format!("the requires of {} admit no input: {}", r.ob.fn_name, why)));
+        out.push(spec_error(r.ob.at, msg));
     }
     out
 }
@@ -148,6 +185,23 @@ mod tests {
         let g = "(defn g [x : i64] -> i64 (:effects []) (:ensures (= result (f x))))";
         let found = structure_of(&format!("{} {} {}", OBLIGATION, g, HARNESS));
         assert_eq!(found.len(), 1);
-        assert!(found[0].contains("refers to f"), "{:?}", found);
+        assert!(found[0].contains("reaches f via (f)"), "{:?}", found);
+    }
+
+    #[test]
+    fn a_contract_may_not_reach_an_obligation_through_fixed_code() {
+        let src = "(defn predicate [] -> Bool (:effects []))
+                   (defn helper [] -> Bool (:effects []) (predicate))
+                   (defn f [] -> i64 (:effects []) (:ensures (helper)))";
+        let found = structure_of(&format!("{} {}", src, HARNESS.replace("(f 1)", "0")));
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert!(found[0].contains("reaches predicate via (helper predicate)"), "{:?}", found);
+    }
+
+    #[test]
+    fn an_empty_spec_and_a_harness_with_requires_are_defects() {
+        assert!(structure_of("")[0].contains("an empty spec"));
+        let with_requires = HARNESS.replace("(:budget", "(:requires true) (:budget");
+        assert!(structure_of(&format!("{} {}", OBLIGATION, with_requires))[0].contains("may not have requires"));
     }
 }
