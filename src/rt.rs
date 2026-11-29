@@ -766,16 +766,12 @@ impl<'p> Interp<'p> {
             }
             B::Print => {
                 self.check_effect("io", "print")?;
-                let s: Vec<String> = args
-                    .iter()
-                    .map(|a| match a {
-                        Value::Str(s) => s.to_string(),
-                        o => self.prog.show(o),
-                    })
-                    .collect();
+                // One form a call, with strings quoted: text a program prints
+                // must not pass for a line of warrant's own (D43).
+                let shown: String = args.iter().map(|a| format!(" {}", self.prog.show(a))).collect();
                 #[expect(clippy::print_stdout, reason = "print is the language's io effect; M2 has no other output channel yet")]
                 {
-                    println!("{}", s.join(" "));
+                    println!("(print{})", shown);
                 }
                 Ok(Value::Bool(true))
             }

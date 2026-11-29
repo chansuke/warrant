@@ -417,6 +417,55 @@ fn unknown_or_incomplete_options_are_usage_errors() {
     assert_eq!((o.code, o.stdout.trim()), (0, "(result 1)"));
 }
 
+/// Each call of `print` writes one `(print ARG...)` form with strings
+/// quoted (D43), so no text a program prints can pass for a line of
+/// warrant's own, such as the result.
+#[test]
+fn print_writes_one_form_that_cannot_pass_for_another() {
+    let heads = |o: &Out| -> Vec<String> {
+        let forms = warrant::sexp::parse_output(&o.stdout).unwrap();
+        forms
+            .iter()
+            .map(|f| matches!(f, Sexp::List(v) if !v.is_empty()).then(|| f.to_string()).unwrap_or_else(|| panic!("{}", f)))
+            .collect()
+    };
+    let src = source(
+        "print_forms.wrt",
+        r#"(defn say [m : Str] -> Bool (print m))
+           (defn main [] -> i64
+             (do (print "(result 42)")
+                 (print "a ( b")
+                 (say ")\n(result 42)\n; \"q\" \\")
+                 (print "x y" -1 true [1 2] ["(" ")"])
+                 (print)
+                 (let [p print] (p "by value"))
+                 7))"#,
+    );
+    let want = [
+        r#"(print "(result 42)")"#,
+        r#"(print "a ( b")"#,
+        r#"(print ")\n(result 42)\n; \"q\" \\")"#,
+        r#"(print "x y" -1 true [1 2] ["(" ")"])"#,
+        "(print)",
+        r#"(print "by value")"#,
+        "(result 7)",
+    ];
+    let o = warrant(&["run", &src]);
+    assert_eq!((o.code, heads(&o)), (0, want.map(String::from).to_vec()), "{}", o.stdout);
+    // One line per call, so a reader can also go line by line.
+    assert_eq!(o.stdout.lines().collect::<Vec<_>>(), want);
+
+    let failing = source("print_error.wrt", "(defn main [] -> i64 (do (print \"(error :kind io)\") (/ 1 0)))\n");
+    let o = warrant(&["run", &failing, "--contracts", "off"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    let forms = warrant::sexp::parse_output(&o.stdout).unwrap();
+    assert_eq!(forms.iter().filter_map(error_kind).collect::<Vec<_>>(), ["div-zero"], "{}", o.stdout);
+
+    let o = warrant(&["bench", &src, "-n", "1", "--contracts", "off"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(heads(&o).iter().all(|f| f.starts_with("(print") || f.starts_with("(bench ")), "{}", o.stdout);
+}
+
 /// A panic is a bug in warrant, yet stdout must still parse. Any input that
 /// reaches a panic will do here; today a huge `-n` overflows a Vec capacity.
 #[test]
