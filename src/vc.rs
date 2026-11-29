@@ -20,11 +20,19 @@ use crate::types::{Ty, TypeInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum VcKind {
-    Requires { callee: String, index: usize },
-    Ensures { index: usize },
+    Requires {
+        callee: String,
+        index: usize,
+    },
+    Ensures {
+        index: usize,
+    },
     Overflow,
     DivZero,
     Bounds,
+    /// The requires of a spec obligation contradict each other. Unlike the
+    /// others, `proved` here is a defect of the spec (D35).
+    Vacuous,
 }
 
 impl VcKind {
@@ -35,6 +43,7 @@ impl VcKind {
             VcKind::Overflow => "overflow",
             VcKind::DivZero => "div-zero",
             VcKind::Bounds => "bounds",
+            VcKind::Vacuous => "vacuous",
         }
     }
 
@@ -45,6 +54,7 @@ impl VcKind {
             VcKind::Overflow => "overflow".into(),
             VcKind::DivZero => "div-zero".into(),
             VcKind::Bounds => "bounds".into(),
+            VcKind::Vacuous => "vacuous".into(),
         }
     }
 }
@@ -100,7 +110,47 @@ impl Obligation {
 pub fn generate(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
     let mut out = Vec::new();
     for d in &m.fns {
-        let mut x = Exec {
+        let mut x = Exec::new(m, ty, d);
+        x.function(d);
+        out.append(&mut x.out);
+    }
+    out
+}
+
+/// For each spec obligation with requires, a `vacuous` VC whose goal is
+/// `false` under the requires: `proved` means no input satisfies them, and
+/// the counterexample of `failed` is an input that does.
+pub fn vacuity(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
+    let mut out = Vec::new();
+    for d in m.fns.iter().filter(|d| d.is_obligation() && !d.spec.requires.is_empty()) {
+        let mut x = Exec::new(m, ty, d);
+        x.emit = false;
+        x.all_defs = true;
+        let mut env = x.params(d);
+        let mut exact = true;
+        for c in &d.spec.requires {
+            match x.eval(&c.expr, &mut env) {
+                V::T(t) => x.facts.push(t),
+                _ => exact = false,
+            }
+        }
+        x.emit = true;
+        let at = Origin::of(&d.spec.requires[0].expr);
+        if exact && x.approx == 0 {
+            x.require(VcKind::Vacuous, at, "false".into());
+        } else {
+            // A model of over-approximated requires need not be a real input.
+            let why = "the requires use a value the SMT encoding only approximates, so a model is not a witness";
+            x.obligation(VcKind::Vacuous, at, Goal::Unsupported(why.into()));
+        }
+        out.append(&mut x.out);
+    }
+    out
+}
+
+impl<'a> Exec<'a> {
+    fn new(m: &'a Module, ty: &'a TypeInfo, d: &FnDecl) -> Exec<'a> {
+        Exec {
             m,
             ty,
             fn_name: d.name.clone(),
@@ -117,11 +167,10 @@ pub fn generate(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
             counted: HashMap::new(),
             defs: Vec::new(),
             perms: Vec::new(),
-        };
-        x.function(d);
-        out.append(&mut x.out);
+            approx: 0,
+            all_defs: false,
+        }
     }
-    out
 }
 
 #[derive(Clone)]
@@ -186,6 +235,13 @@ struct Exec<'a> {
     /// never guarded by a branch condition.
     defs: Vec<String>,
     perms: Vec<String>,
+    /// How many values were over-approximated (a fresh constant standing for
+    /// something the encoding does not compute). A `vacuous` VC trusts a
+    /// model only when this stays 0.
+    approx: usize,
+    /// Assert every definition, not only those the goal needs. Leaving one
+    /// out weakens the facts, which is sound for a proof but not for a model.
+    all_defs: bool,
 }
 
 fn vs(t: &Ty) -> Option<&'static str> {
@@ -209,7 +265,7 @@ impl<'a> Exec<'a> {
         let mut s = String::from(PRELUDE);
         // Quantifiers over vectors keep Z3 from finding counterexamples, so
         // only `perm?` goals get the counts. Leaving definitions out is sound.
-        let counts = self.perms.iter().any(|p| goal.contains(p.as_str()));
+        let counts = self.all_defs || self.perms.iter().any(|p| goal.contains(p.as_str()));
         if counts {
             s += COUNTS;
         }
@@ -284,6 +340,7 @@ impl<'a> Exec<'a> {
 
     /// A new unconstrained value of type `t`, known only to be in range.
     fn fresh_val(&mut self, t: &Ty, hint: &str) -> V<'a> {
+        self.approx += 1;
         if let Ty::Fn(..) = t {
             return V::F(FnV::Unknown);
         }
@@ -314,7 +371,11 @@ impl<'a> Exec<'a> {
         let x = self.binder();
         let t = "true".to_string();
         let (guard, body) = match self.vec_ops.get(term).cloned() {
-            None => return n,
+            None => {
+                // Counts of a term we cannot see into are unconstrained.
+                self.approx += 1;
+                return n;
+            }
             Some(VecOp::Concat(a, b)) => (t, format!("(+ (cnt-VI {} {x}) (cnt-VI {} {x}))", self.counts_of(&a), self.counts_of(&b), x = x)),
             Some(VecOp::Cons(h, v)) => (t, format!("(+ (cnt-VI {} {x}) (ite (= {x} {}) 1 0))", self.counts_of(&v), h, x = x)),
             Some(VecOp::Rest(v)) => {
@@ -382,6 +443,34 @@ impl<'a> Exec<'a> {
     // ---------- functions ----------
 
     fn function(&mut self, d: &'a FnDecl) {
+        let mut env = self.params(d);
+        self.assume_requires(d, &mut env);
+        self.site = Site::Body;
+        if d.is_obligation() {
+            // A spec obligation: nothing to prove about a body. Its clauses
+            // must still be well defined for every result, each assuming the
+            // ones before it, as run-time checks evaluate them in order.
+            let result = self.fresh_val(&Ty::from_type(&d.ret), "result");
+            env.push(("result".into(), result));
+            for (index, c) in d.spec.ensures.iter().enumerate() {
+                self.site = Site::Ensures(index);
+                if let V::T(t) = self.eval(&c.expr, &mut env) {
+                    self.facts.push(t);
+                }
+            }
+            return;
+        }
+        let result = self.eval_seq(&d.body, &mut env);
+        env.push(("result".into(), result));
+        for (index, c) in d.spec.ensures.iter().enumerate() {
+            self.site = Site::Ensures(index);
+            let g = self.eval(&c.expr, &mut env);
+            self.require_value(VcKind::Ensures { index }, Origin::of(&c.expr), g);
+        }
+    }
+
+    /// Declares the parameters, with their ranges as facts.
+    fn params(&mut self, d: &FnDecl) -> Env<'a> {
         let mut env: Env<'a> = Vec::new();
         for p in &d.params {
             let t = Ty::from_type(&p.ty);
@@ -399,19 +488,15 @@ impl<'a> Exec<'a> {
             };
             env.push((p.name.clone(), v));
         }
+        env
+    }
+
+    fn assume_requires(&mut self, d: &'a FnDecl, env: &mut Env<'a>) {
         for (index, c) in d.spec.requires.iter().enumerate() {
             self.site = Site::Requires(index);
-            if let V::T(t) = self.eval(&c.expr, &mut env) {
+            if let V::T(t) = self.eval(&c.expr, env) {
                 self.facts.push(t);
             }
-        }
-        self.site = Site::Body;
-        let result = self.eval_seq(&d.body, &mut env);
-        env.push(("result".into(), result));
-        for (index, c) in d.spec.ensures.iter().enumerate() {
-            self.site = Site::Ensures(index);
-            let g = self.eval(&c.expr, &mut env);
-            self.require_value(VcKind::Ensures { index }, Origin::of(&c.expr), g);
         }
     }
 
@@ -593,7 +678,14 @@ impl<'a> Exec<'a> {
         }
         let mut ts = Vec::with_capacity(args.len());
         for a in args {
-            let V::T(x) = a else { return self.fresh_val(ret, b.name()) };
+            let V::T(x) = a else {
+                // The operation can still fail at run time: its obligation
+                // stays, unprovable, rather than vanishing.
+                if let Some(kind) = failure_kind(b) {
+                    self.obligation(kind, at, Goal::Unsupported(format!("an argument of {} has no SMT encoding", b.name())));
+                }
+                return self.fresh_val(ret, b.name());
+            };
             ts.push(x);
         }
         let sfx = || tys.first().and_then(vs).expect("type checker proved a vector of an encodable element");
@@ -717,8 +809,18 @@ impl<'a> Exec<'a> {
     /// no approximations) is inlined as a `lambda` or `forall` over `k`.
     fn higher_order(&mut self, b: Builtin, mut args: Vec<V<'a>>, tys: &[Ty], ret: &Ty, at: Origin) -> V<'a> {
         let vec_ty = tys.last().expect("arity checked").clone();
-        let V::T(v) = args.pop().expect("arity checked") else { return self.fresh_val(ret, b.name()) };
-        let Some(s) = vs(&vec_ty) else { return self.fresh_val(ret, b.name()) };
+        let xs = args.pop().expect("arity checked");
+        let (V::T(v), Some(s)) = (xs, vs(&vec_ty)) else {
+            // No encoding for the vector: apply the function to an arbitrary
+            // element (and accumulator), so obligations in it still hold for
+            // every element.
+            let f = args.remove(0);
+            let Ty::Vec(elem_ty) = &vec_ty else { unreachable!("type checker proved a vector") };
+            let elem = self.fresh_val(elem_ty, "elem");
+            let call_args = if b == Builtin::Fold { vec![self.fresh_val(ret, "acc"), elem] } else { vec![elem] };
+            self.apply(f, call_args, &tys[0], at);
+            return self.fresh_val(ret, b.name());
+        };
         let f = args.remove(0);
         let k = self.fresh_sym("k");
         self.decls.push(format!("(declare-const {} Int)", k));
@@ -743,13 +845,30 @@ impl<'a> Exec<'a> {
             }
             _ => {
                 let r = self.fresh_val(ret, b.name());
-                if let (V::T(r), Some(rs)) = (&r, vs(ret)) {
-                    let rel = if b == B::Map { "=" } else { "<=" };
+                // `fold` returns whatever its function builds, so its length
+                // is unrelated to the input's.
+                let rel = match b {
+                    B::Map => Some("="),
+                    B::Filter => Some("<="),
+                    _ => None,
+                };
+                if let (V::T(r), Some(rs), Some(rel)) = (&r, vs(ret), rel) {
                     self.facts.push(format!("({} (len-{} {}) (len-{} {}))", rel, rs, r, s, v));
                 }
                 r
             }
         }
+    }
+}
+
+/// The obligation a builtin raises when it can fail at run time.
+fn failure_kind(b: Builtin) -> Option<VcKind> {
+    use Builtin as B;
+    match b {
+        B::Add | B::Sub | B::Mul => Some(VcKind::Overflow),
+        B::Div | B::Mod => Some(VcKind::DivZero),
+        B::Get | B::Slice | B::Rest | B::Range => Some(VcKind::Bounds),
+        _ => None,
     }
 }
 
@@ -837,6 +956,25 @@ mod tests {
             "(defn f [xs : (Vec i64)] -> (Vec i64) (:requires (all? (fn [x] (and (< x 1000) (> x -1000))) xs)) (map (fn [x] (* x x)) xs))",
             "proved",
         );
+    }
+
+    #[test]
+    fn a_failing_operation_on_a_value_with_no_encoding_still_has_an_obligation() {
+        // `xs` is a nested vector, which has no SMT encoding. The `get` can
+        // still fail at run time, so it must not vanish from the VCs.
+        let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> Bool (or (= (get xs 5) [1]) true))") else { return };
+        assert!(v.iter().any(|(_, k, r)| k == "bounds" && r == "unsupported"), "{:?}", v);
+        let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> (Vec i64) (map (fn [x] (get x 3)) xs))") else { return };
+        assert!(v.iter().any(|(_, k, r)| k == "bounds" && r.starts_with("failed")), "{:?}", v);
+    }
+
+    #[test]
+    fn fold_says_nothing_about_the_length_of_its_result() {
+        // Folding an empty vector returns the initial value, here of length 1.
+        let src = "(defn f [] -> Bool (or (= (len (fold (fn [acc x] acc) [1] (range 0))) 0) (= 1 (/ 1 0))))";
+        let Some(v) = verdicts(src) else { return };
+        let div = v.iter().find(|(_, k, _)| k == "div-zero").expect("a div-zero VC");
+        assert!(div.2.starts_with("failed"), "{:?}", v);
     }
 
     #[test]

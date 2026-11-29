@@ -13,6 +13,8 @@ pub enum ErrorKind {
     Load,
     Io,
     Usage,
+    /// A defect of a spec file (D33), which a human fixes.
+    Spec,
     // The program is wrong or failed while running: exit 1.
     Type,
     Effect,
@@ -36,6 +38,7 @@ impl ErrorKind {
             ErrorKind::Load => "load",
             ErrorKind::Io => "io",
             ErrorKind::Usage => "usage",
+            ErrorKind::Spec => "spec",
             ErrorKind::Type => "type",
             ErrorKind::Effect => "effect",
             ErrorKind::Contract => "contract",
@@ -54,7 +57,7 @@ impl ErrorKind {
     /// 101 for a bug in warrant.
     pub fn exit_code(self) -> i32 {
         match self {
-            ErrorKind::Parse | ErrorKind::Syntax | ErrorKind::Load | ErrorKind::Io | ErrorKind::Usage => 2,
+            ErrorKind::Parse | ErrorKind::Syntax | ErrorKind::Load | ErrorKind::Io | ErrorKind::Usage | ErrorKind::Spec => 2,
             ErrorKind::Type
             | ErrorKind::Effect
             | ErrorKind::Contract

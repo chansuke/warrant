@@ -19,6 +19,7 @@ pub mod rt;
 pub mod sexp;
 pub mod smt;
 pub mod solver;
+pub mod spec;
 pub mod specdiff;
 pub mod types;
 pub mod value;
