@@ -10,8 +10,18 @@ struct Out {
 }
 
 fn warrant(args: &[&str]) -> Out {
-    let o = Command::new(env!("CARGO_BIN_EXE_warrant")).args(args).output().expect("run warrant");
-    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned() }
+    output(Command::new(env!("CARGO_BIN_EXE_warrant")).args(args))
+}
+
+/// Runs `cmd`, which starts `warrant`. Every test goes through here, so each
+/// one also checks that all of stdout parses.
+fn output(cmd: &mut Command) -> Out {
+    let o = cmd.output().expect("run warrant");
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    if let Err(e) = warrant::sexp::parse_output(&stdout) {
+        panic!("{:?}: stdout is not S-expressions ({}): {}", cmd, e.to_sexp(), stdout);
+    }
+    Out { code: o.status.code().unwrap_or(-1), stdout }
 }
 
 /// Writes `src` to a fresh file under the target temp dir and returns its path.
@@ -255,14 +265,9 @@ fn a_proof_cache_shipped_with_the_source_is_not_trusted() {
     }
     std::fs::write(repo.join("p.wrt"), "(defn f [x : i64] -> i64 (:ensures (> result 0)) x)\n(defn main [] -> i64 (f -5))\n").unwrap();
     let run = || {
-        let o = Command::new(env!("CARGO_BIN_EXE_warrant"))
-            .args(["run", "p.wrt"])
-            .current_dir(&repo)
-            .env("HOME", &home)
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .output()
-            .unwrap();
-        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warrant"));
+        let o = output(cmd.args(["run", "p.wrt"]).current_dir(&repo).env("HOME", &home).env("XDG_CACHE_HOME", home.join("cache")));
+        (Some(o.code), o.stdout)
     };
     assert_eq!(run().0, Some(1));
     let user_cache = home.join("cache/warrant/proofs");
@@ -350,6 +355,7 @@ fn error_kind(form: &Sexp) -> Option<&str> {
 fn every_error_kind_prints_one_sexp_and_exits_with_its_class() {
     let cases: &[(&str, &str, &[&str])] = &[
         ("parse", "(defn main [] -> i64 (\n", &[]),
+        ("parse", "(defn main [] -> i64 1.5)\n", &[]),
         ("syntax", "(defn main 1)\n", &[]),
         ("load", "(defn main [] -> i64 1)\n(defn main [] -> i64 2)\n", &[]),
         ("load", "(defn f [] -> i64 1)\n", &[]),
@@ -432,7 +438,6 @@ fn threads_must_be_a_positive_count() {
 /// and compares each with this runtime on one thread.
 #[test]
 fn bench_scaling_compares_each_thread_count_with_one() {
-    // `sexp::parse_all` reads no decimals, so the rows are read as text.
     let rows = |out: &str| -> Vec<(String, Vec<String>)> {
         let body = out.split("(scaling").nth(1).unwrap_or_else(|| panic!("no scaling: {}", out));
         body.lines()
@@ -585,10 +590,9 @@ fn a_spec_needs_satisfiable_requires_and_well_defined_contracts() {
 #[test]
 fn a_spec_is_invalid_without_z3() {
     let path = source("no-z3.spec.wrt", &format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS));
-    let o = Command::new(env!("CARGO_BIN_EXE_warrant")).args(["check", &path, "--no-cache"]).env("PATH", "").output().expect("run warrant");
-    let stdout = String::from_utf8_lossy(&o.stdout);
-    assert_eq!(o.status.code(), Some(2), "{}", stdout);
-    assert!(stdout.contains("z3 not found on PATH; a spec is valid only once its VCs are proved"), "{}", stdout);
+    let o = output(Command::new(env!("CARGO_BIN_EXE_warrant")).args(["check", &path, "--no-cache"]).env("PATH", ""));
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert!(o.stdout.contains("z3 not found on PATH; a spec is valid only once its VCs are proved"), "{}", o.stdout);
 }
 
 #[test]
