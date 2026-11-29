@@ -33,8 +33,9 @@ when its code is gone or a test now catches the mistake on its own.
 
 - Paths: `src/main.rs`, `src/diag.rs`, `src/profile.rs`, `src/specdiff.rs`
 - Added lines: `println!|print!|ErrorKind::`
-- Check: Every stdout line parses with `sexp::parse_all`, and human text goes
-  only to stderr. A new error kind goes into `diag::ErrorKind` and into
+- Check: All of stdout parses with `sexp::parse_output`, and human text goes
+  only to stderr. `output` in `tests/cli.rs` checks each run of `warrant`, so
+  add a test there for a new command or option. A new error kind goes into `diag::ErrorKind` and into
   `exit_class` in `tests/cli.rs`. A new option goes into the option tables in
   `src/main.rs`.
 - Incidents: #7 (a file without `main` exited 1), #8 (`--contrcts off` ran

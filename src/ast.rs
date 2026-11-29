@@ -348,6 +348,7 @@ impl Lowerer<'_> {
         let at = sp.at;
         let kind = match e {
             Sexp::Int(n) => ExprKind::Int(*n),
+            Sexp::Dec(_) => return Err(syntax(at, "a program has no decimals")),
             Sexp::Bool(b) => ExprKind::Bool(*b),
             Sexp::Str(s) => ExprKind::Str(s.clone()),
             Sexp::Kw(k) => return Err(syntax(at, format!(":{} is not an expression", k))),

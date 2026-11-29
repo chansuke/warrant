@@ -13,6 +13,8 @@ pub const MAX_NESTING: usize = 1000;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sexp {
     Int(i64),
+    /// Only in warrant's output (`parse_output`); a program has no decimals.
+    Dec(f64),
     Bool(bool),
     Str(String),
     Sym(String),
@@ -198,10 +200,22 @@ pub fn atom(s: &str, line: usize, col: usize) -> Result<Sexp, ParseError> {
     Ok(Sexp::Sym(s.to_string()))
 }
 
+/// `0.019`: digits on both sides of one point, perhaps after a `-`.
+fn decimal(s: &str) -> Option<f64> {
+    let (whole, frac) = s.strip_prefix('-').unwrap_or(s).split_once('.')?;
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(frac) {
+        return None;
+    }
+    s.parse().ok().filter(|x: &f64| x.is_finite())
+}
+
 pub struct Parser<'a> {
     lex: Lexer<'a>,
     peeked: Option<(Tok, usize, usize)>,
     depth: usize,
+    /// Whether to read decimals, which only warrant's output has.
+    decimals: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -209,7 +223,7 @@ impl<'a> Parser<'a> {
         Self::new_at(src, 1, 1)
     }
     pub fn new_at(src: &'a str, line: usize, col: usize) -> Self {
-        Parser { lex: Lexer::new_at(src, line, col), peeked: None, depth: 0 }
+        Parser { lex: Lexer::new_at(src, line, col), peeked: None, depth: 0, decimals: false }
     }
 
     fn peek(&mut self) -> Result<Option<(Tok, usize, usize)>, ParseError> {
@@ -226,6 +240,13 @@ impl<'a> Parser<'a> {
         self.lex.next_tok()
     }
 
+    fn atom(&self, s: &str, line: usize, col: usize) -> Result<Sexp, ParseError> {
+        match decimal(s).filter(|_| self.decimals) {
+            Some(x) => Ok(Sexp::Dec(x)),
+            None => atom(s, line, col),
+        }
+    }
+
     pub fn parse_expr(&mut self) -> Result<Option<(Sexp, SpanTree)>, ParseError> {
         let Some((tok, l, c)) = self.next()? else { return Ok(None) };
         let mut span = SpanTree::leaf(l, c);
@@ -240,7 +261,7 @@ impl<'a> Parser<'a> {
             Tok::LBrack => Sexp::Vector(self.parse_seq(Tok::RBrack, &mut span)?),
             Tok::RParen | Tok::RBrack => return Err(ParseError::new(l, c, "unexpected closing bracket")),
             Tok::Str(s) => Sexp::Str(s),
-            Tok::Atom(a) => atom(&a, l, c)?,
+            Tok::Atom(a) => self.atom(&a, l, c)?,
         };
         if matches!(e, Sexp::List(_) | Sexp::Vector(_)) {
             self.depth -= 1;
@@ -291,8 +312,17 @@ pub fn parse_all(src: &str) -> Result<Vec<Sexp>, ParseError> {
     parse_all_spanned(src).map(|(forms, _)| forms)
 }
 
+/// Reads what warrant prints: the grammar of programs plus decimals, such as
+/// the times in `(parse-ms 0.019)`.
+pub fn parse_output(text: &str) -> Result<Vec<Sexp>, ParseError> {
+    parse_forms(Parser { decimals: true, ..Parser::new(text) }).map(|(forms, _)| forms)
+}
+
 pub fn parse_all_spanned(src: &str) -> Result<(Vec<Sexp>, Vec<SpanTree>), ParseError> {
-    let mut p = Parser::new(src);
+    parse_forms(Parser::new(src))
+}
+
+fn parse_forms(mut p: Parser<'_>) -> Result<(Vec<Sexp>, Vec<SpanTree>), ParseError> {
     let (mut forms, mut spans) = (Vec::new(), Vec::new());
     while let Some((e, s)) = p.parse_expr()? {
         forms.push(e);
@@ -322,6 +352,14 @@ fn write_flat(e: &Sexp, out: &mut String) {
     };
     match e {
         Sexp::Int(n) => out.push_str(&n.to_string()),
+        // Display writes no exponent, and no point in a whole number.
+        Sexp::Dec(x) => {
+            let s = x.to_string();
+            out.push_str(&s);
+            if !s.contains('.') {
+                out.push_str(".0");
+            }
+        }
         Sexp::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Sexp::Str(s) => out.push_str(&quote_str(s)),
         Sexp::Sym(s) => out.push_str(s),
@@ -435,6 +473,21 @@ mod tests {
         assert_eq!(at(&s[0].kids[1]), (2, 3));
         assert_eq!(at(&s[0].kids[1].kids[1]), (2, 6));
         assert_eq!(at(&s[0].kids[2].kids[0]), (3, 4));
+    }
+
+    #[test]
+    fn only_output_has_decimals() {
+        let text = "(check (parse-ms 0.019) -1.50 2.0 3 [1.0])";
+        let forms = parse_output(text).unwrap();
+        assert_eq!(flat(&forms[0]), "(check (parse-ms 0.019) -1.5 2.0 3 [1.0])");
+        assert_eq!(parse_output(&flat(&forms[0])).unwrap(), forms);
+        let e = parse_all(text).unwrap_err();
+        assert_eq!((e.line, e.col, e.msg.as_str()), (1, 18, "invalid integer literal `0.019` (must fit i64)"));
+        for bad in ["1.", "1.2.3", "1.5x", "1e3", "1.5e3", "-1.", &format!("{}.0", "9".repeat(400))] {
+            assert!(parse_output(bad).is_err(), "{}", bad);
+        }
+        // Not numbers in either grammar.
+        assert_eq!(parse_output(".5 -.5 .").unwrap(), parse_all(".5 -.5 .").unwrap());
     }
 
     #[test]

@@ -26,7 +26,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 
 | ファイル | 役割 |
 |---|---|
-| `src/sexp.rs` | 字句解析・構文解析（位置付きエラー、`SpanTree`）、`flat` / `pretty` 表示、`is_clause` |
+| `src/sexp.rs` | 字句解析・構文解析（位置付きエラー、`SpanTree`）、`flat` / `pretty` 表示、`is_clause`。`parse_output` は warrant の出力を読む（プログラムの文法に小数を足したもの、D42） |
 | `src/wisp.rs` | Wisp 表示の印字と構文解析（可逆、`parse_spanned`） |
 | `src/ast.rs` | `lower`: defn と節の解析、名前解決、型注釈の解析。静的検査はすべてここの `Module` を読む |
 | `src/builtin.rs` | 組み込み関数の `enum Builtin` と名前の対応 |
@@ -59,7 +59,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | 不変条件 | 検査 |
 |---|---|
 | Wisp 往復: 任意の正規形 `f` で `wisp::parse(&wisp::print_all(&f)) == f` | `tests/properties.rs` の `any_canonical_form_roundtrips_through_wisp_and_pretty`、`tests/m0.rs`、`wisp.rs` のテスト。新しい構文には往復テストを足す |
-| 出力はすべて S式。エラーは `(error :kind K :msg "..." ...)`。数値キーは単位付き（`-ms`）。usage だけは stderr | `tests/cli.rs` の `every_error_kind_prints_one_sexp_and_exits_with_its_class`。ライブラリは `src/lib.rs` で `print_stdout` を禁じる |
+| 出力はすべて S式。エラーは `(error :kind K :msg "..." ...)`。数値キーは単位付き（`-ms`）。usage だけは stderr | `tests/cli.rs` の `output`（すべての実行の stdout を `sexp::parse_output` で読む）と `every_error_kind_prints_one_sexp_and_exits_with_its_class`。ライブラリは `src/lib.rs` で `print_stdout` を禁じる |
 | 終了コード: 0 成功 / 1 実行時・契約・エフェクト・型 / 2 構文・ロード・使い方・仕様ファイルの誤り / 3 性能予算超過 / 101 内部エラー | `diag::ErrorKind::exit_code` と `tests/cli.rs` の `exit_class` |
 | i64 はラップしない。溢れたら `overflow` エラー | `tests/cli.rs` の overflow の例、`tests/runtime_diff.rs` |
 | エフェクト検査は推移的 | `tests/m0.rs` の `effect_leak_is_caught_transitively`、`effects.rs` のテスト |
