@@ -10,6 +10,7 @@
 pub mod ast;
 pub mod builtin;
 pub mod cache;
+pub mod conform;
 pub mod contracts;
 pub mod diag;
 pub mod effects;

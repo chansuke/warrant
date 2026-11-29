@@ -376,7 +376,9 @@ impl<'a> Exec<'a> {
         let mut s = String::from(PRELUDE);
         // Quantifiers over vectors keep Z3 from finding counterexamples, so
         // only `perm?` goals get the counts. Leaving definitions out is sound.
-        let counts = self.all_defs || self.perms.iter().any(|p| goal.contains(p.as_str()));
+        // Without a `perm?` nothing refers to them, and they would keep Z3
+        // from finding the model a `vacuous` VC needs.
+        let counts = self.perms.iter().any(|p| self.all_defs || goal.contains(p.as_str()));
         if counts {
             s += COUNTS;
         }

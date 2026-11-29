@@ -20,7 +20,7 @@ const LAYERS: &[&[&str]] = &[
     &["solver"],
     &["vc", "cache"],
     &["verify"],
-    &["specdiff", "spec", "ir"],
+    &["specdiff", "spec", "conform", "ir"],
     &["value"],
     &["rt"],
 ];

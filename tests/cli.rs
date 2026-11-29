@@ -953,6 +953,20 @@ fn a_spec_needs_satisfiable_requires_and_well_defined_contracts() {
 }
 
 #[test]
+fn a_spec_with_requires_that_some_input_meets_is_valid() {
+    if !have_z3() {
+        return;
+    }
+    let vector = "(defn f [xs : (Vec i64)] -> i64 (:effects []) (:requires (> (len xs) 0) (sorted? xs)) (:ensures (>= result (get xs 0))))
+                  (defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) (f [1 2]))";
+    for (name, src) in [("sat-i64", format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS)), ("sat-vector", vector.to_string())] {
+        let o = check_spec(&format!("{}.spec.wrt", name), &src);
+        assert_eq!(o.code, 0, "{}: {}", name, o.stdout);
+        assert!(o.stdout.contains("(spec :status ok)"), "{}: {}", name, o.stdout);
+    }
+}
+
+#[test]
 fn a_spec_is_invalid_without_z3() {
     let path = source("no-z3.spec.wrt", &format!("{}{}", SPEC_OBLIGATION, SPEC_HARNESS));
     let o = output(Command::new(env!("CARGO_BIN_EXE_warrant")).args(["check", &path, "--no-cache"]).env("PATH", ""));
@@ -967,4 +981,266 @@ fn run_and_bench_refuse_a_spec_file() {
         assert_eq!(o.code, 2, "{}: {}", cmd, o.stdout);
         assert!(o.stdout.contains("defn msort has no body"), "{}: {}", cmd, o.stdout);
     }
+}
+
+const PICK_SPEC: &str = "(defn small? [x : i64] -> Bool (:effects []) (:ensures (= result (< x 100))) (< x 100))
+(defn f [x : i64] -> i64 (:effects []) (:requires (> x 0) (< x 50)) (:ensures (> result x) (small? result)))
+(defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (f 1))
+";
+const PICK_IMPL: &str =
+    "(defn f [x : i64] -> i64 (:effects []) (:requires (> x 0) (< x 50)) (:ensures (> result x) (small? result)) (+ x 1))\n";
+
+/// Any load average will do, so a busy machine does not change the result.
+const ANY_LOAD: &[&str] = &["--load-max", "1000000"];
+
+/// `conform` on a spec and an implementation.
+fn conform(name: &str, spec: &str, imp: &str, opts: &[&str]) -> Out {
+    let (s, i) = (source(&format!("{}.spec.wrt", name), spec), source(&format!("{}.impl.wrt", name), imp));
+    let mut args = vec!["conform", s.as_str(), i.as_str()];
+    args.extend_from_slice(opts);
+    warrant(&args)
+}
+
+#[test]
+fn conform_accepts_msort_and_its_wisp_view() {
+    if !have_z3() {
+        return;
+    }
+    let msort = std::fs::read_to_string("examples/msort.wrt").unwrap();
+    let imp = msort[..msort.find("(defn gen").unwrap()]
+        .replace("(:requires (sorted? a) (sorted? b))", "(:requires (sorted? a) (sorted? b)) (:decreases (+ (len a) (len b)))")
+        .replace("(:ensures (sorted? result) (perm? result xs)", "(:decreases (len xs)) (:ensures (sorted? result) (perm? result xs)");
+    // A budget any machine meets: this tests the judgement, not the speed.
+    let spec = std::fs::read_to_string("examples/msort.spec.wrt").unwrap().replace("(wall-ms 400)", "(wall-ms 60000)");
+    // The run that checks every clause is quadratic in n, through merge.
+    let spec = spec.replace("(gen 100000 42)", "(gen 2000 42)");
+    let o = conform("conform-msort", &spec, &imp, ANY_LOAD);
+    if std::path::Path::new("/proc/loadavg").exists() {
+        assert_eq!(o.code, 0, "{}", o.stdout);
+        assert!(o.stdout.starts_with("(conform :status ok"), "{}", o.stdout);
+        assert!(o.stdout.contains("(budget :status ok :wall-ms 60000 :median-ms "), "{}", o.stdout);
+        let o = conform("conform-slow", &spec.replace("60000", "1"), &imp, ANY_LOAD);
+        assert_eq!(o.code, 3, "{}", o.stdout);
+        assert!(o.stdout.starts_with("(conform :status over-budget") && o.stdout.contains(" :over-ms "), "{}", o.stdout);
+    }
+    let view = warrant(&["fmt", &source("conform-view.impl.wrt", &imp), "--to", "wisp"]).stdout;
+    let (s, i) = (source("conform-view.spec.wrt", &spec), source("conform-view.impl.wisp", &view));
+    // No load average is this low, so nothing counts: exit 4.
+    let o = warrant(&["conform", &s, &i, "--load-max", "-1", "--attempts", "2", "--wait-s", "0"]);
+    assert_eq!(o.code, 4, "{}", o.stdout);
+    assert!(o.stdout.starts_with("(conform :status inconclusive"), "{}", o.stdout);
+    assert_eq!(o.stdout.matches("(attempt :valid false").count(), 2, "{}", o.stdout);
+}
+
+#[test]
+fn conform_accepts_a_contract_that_refines_the_spec() {
+    if !have_z3() {
+        return;
+    }
+    let uncalled = PICK_SPEC.replace("(f 1))", "1)");
+    let ordered = "(defn f [] -> (Vec i64) (:effects []) (:ensures (> (len result) 0) (= (get result 0) 7)))
+                   (defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (len (f)))";
+    let cases = [
+        ("same", PICK_SPEC, PICK_IMPL.to_string()),
+        ("weaker-requires", PICK_SPEC, PICK_IMPL.replace("(> x 0) (< x 50)", "(> x -9) (< x 90)")),
+        ("stronger-ensures", PICK_SPEC, PICK_IMPL.replace("(> result x)", "(= result (+ x 1))")),
+        // The requires of an obligation nothing calls are met by its probe.
+        ("not-called", uncalled.as_str(), PICK_IMPL.to_string()),
+        ("calls-fixed-code", PICK_SPEC, PICK_IMPL.replace("(+ x 1))", "(if (small? x) (+ x 1) (+ x 1)))")),
+        // What nothing reaches is not judged.
+        ("unused", PICK_SPEC, format!("{}(defn unused [x : i64] -> i64 (unused (+ x 1)))", PICK_IMPL)),
+        // A later clause of the spec may assume an earlier one.
+        ("ordered", ordered, "(defn f [] -> (Vec i64) (:effects []) (:ensures (and (> (len result) 0) (= (get result 0) 7))) [7])".into()),
+    ];
+    for (name, spec, imp) in cases {
+        let o = conform(&format!("refines-{}", name), spec, &imp, &["--load-max", "-1", "--attempts", "1"]);
+        // Past every proof and the checked run: only the load is at fault.
+        assert_eq!(o.code, 4, "{}: {}", name, o.stdout);
+        // In "same", the one requires clause of each kind and both ensures.
+        assert!(name != "same" || o.stdout.contains(" :same-text 4 "), "{}", o.stdout);
+    }
+}
+
+#[test]
+fn conform_rejects_what_does_not_meet_the_spec() {
+    if !have_z3() {
+        return;
+    }
+    let imp = |from: &str, to: &str| {
+        assert!(PICK_IMPL.contains(from), "{}", from);
+        PICK_IMPL.replace(from, to)
+    };
+    let uncalled = PICK_SPEC.replace("(f 1))", "1)");
+    let pos = "(defn pos [x : i64] -> i64 (:effects []) (:requires (> x 0)) x)\n";
+    let cases: &[(&str, &str, String, &str)] = &[
+        ("missing", PICK_SPEC, "(defn g [] -> i64 1)".into(), "(issue :kind missing :fn f :file spec :at (line 2 col 1)"),
+        ("type", PICK_SPEC, imp("[x : i64] -> i64", "[x : i64] -> Bool"), "(issue :kind signature :fn f :file impl :at (line 1 col 1)"),
+        ("parameter-name", PICK_SPEC, PICK_IMPL.replace("x", "y"), ":kind signature"),
+        (
+            "fixed-name",
+            PICK_SPEC,
+            format!("{}(defn small? [x : i64] -> Bool true)", PICK_IMPL),
+            "(issue :kind name :fn small? :file impl :at (line 2",
+        ),
+        ("own-main", PICK_SPEC, format!("{}(defn main [] -> i64 1)", PICK_IMPL), ":kind name :fn main"),
+        ("no-effects", PICK_SPEC, imp("(:effects []) ", ""), ":kind effects :fn f"),
+        ("wider-effects", PICK_SPEC, imp("(:effects [])", "(:effects [io])"), ":kind effects :fn f"),
+        ("hidden-effects", PICK_SPEC, imp("(+ x 1))", "(do (print x) (+ x 1)))"), "(issue :kind effect :file impl"),
+        ("budget", PICK_SPEC, imp("(:effects [])", "(:effects []) (:budget (wall-ms 1))"), ":kind budget :fn f"),
+        (
+            "weaker-ensures",
+            PICK_SPEC,
+            imp("(> result x) ", ""),
+            "(issue :kind refinement :fn f :clause (ensures 0) :file spec :at (line 2 col 79)",
+        ),
+        ("stronger-requires", PICK_SPEC, imp("(> x 0)", "(> x 5)"), "(issue :kind refinement :fn f :clause (requires 0) :file impl"),
+        ("contradictory-requires", PICK_SPEC, imp("(> x 0)", "(> x 0) false"), ":kind refinement :fn f :clause (requires 1)"),
+        ("wrong-body", PICK_SPEC, imp("(+ x 1))", "x)"), "(issue :kind proof :fn f :file impl"),
+        // Nothing calls f, and its contract has the text of the spec.
+        ("wrong-body-not-called", &uncalled, imp("(+ x 1))", "x)"), "(issue :kind proof :fn f"),
+        ("unsafe-body", PICK_SPEC, imp("(+ x 1))", "(do (/ 1 (- x 7)) (+ x 1)))"), ":vc (div-zero) :status failed :counterexample (x 7)"),
+        ("unsupported", PICK_SPEC, imp("(+ x 1))", "(do (get [[1]] 0) (+ x 1)))"), ":vc (bounds) :status unsupported"),
+        (
+            "loops",
+            PICK_SPEC,
+            imp("(+ x 1))", "(f x))"),
+            "(issue :kind termination :fn f :file impl :at (line 1 col 1) :msg \"this function is recursive",
+        ),
+        (
+            "loops-measured",
+            PICK_SPEC,
+            imp("(+ x 1))", "(f x))").replace("(:effects [])", "(:effects []) (:decreases x)"),
+            ":vc (decreases :callee f)",
+        ),
+        (
+            "helper-loops",
+            PICK_SPEC,
+            format!("{}(defn h [] -> i64 (:ensures false) (h))", imp("(+ x 1))", "(h))")),
+            ":kind termination :fn h",
+        ),
+        // Only the contract reaches the helper, and nothing contradicts it.
+        (
+            "clause-helper-loops",
+            PICK_SPEC,
+            format!("{}(defn h [x : i64] -> Bool (:ensures false) (h x))", imp("(:ensures ", "(:ensures (h x) ")),
+            ":kind termination :fn h",
+        ),
+        ("calls-main", PICK_SPEC, imp("(+ x 1))", "(+ x (main)))"), ":kind termination"),
+        ("inner-call", PICK_SPEC, format!("{}{}", pos, imp("(+ x 1))", "(do (pos 0) (+ x 1)))")), ":vc (requires :callee pos :clause 0)"),
+        (
+            "by-value",
+            PICK_SPEC,
+            format!("{}{}", pos, imp("(+ x 1))", "(let [g pos] (do (g 0) x)))")),
+            "(issue :kind level :fn pos :clause (requires 0)",
+        ),
+        ("unbound", PICK_SPEC, imp("(+ x 1))", "(+ x nope))"), "(issue :kind unbound :file impl"),
+        ("ill-typed-unused", PICK_SPEC, format!("{}(defn g [] -> i64 true)", PICK_IMPL), "(issue :kind type :file impl :at (line 2"),
+        ("ill-typed", PICK_SPEC, imp("(+ x 1))", "true)"), "(issue :kind type :file impl"),
+    ];
+    for (name, spec, imp, want) in cases {
+        let o = conform(&format!("rejects-{}", name), spec, imp, ANY_LOAD);
+        assert_eq!(o.code, 1, "{}: {}", name, o.stdout);
+        assert!(o.stdout.starts_with("(conform :status failed"), "{}: {}", name, o.stdout);
+        assert!(o.stdout.contains(want), "{}: no {:?} in {}", name, want, o.stdout);
+        assert!(!o.stdout.contains("(budget "), "{}: measured: {}", name, o.stdout);
+    }
+    // Z3 finds no model for the counts of a literal and says unknown.
+    let msort = "(defn msort [xs : (Vec i64)] -> (Vec i64) (:effects []) (:ensures (sorted? result) (perm? result xs)) [1 2])";
+    let spec = "(defn msort [xs : (Vec i64)] -> (Vec i64) (:effects []) (:ensures (sorted? result) (perm? result xs)))
+                (defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) 1)";
+    let o = conform("rejects-unknown", spec, msort, ANY_LOAD);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains(":vc (ensures :clause 1) :status unknown"), "{}", o.stdout);
+}
+
+/// What the proofs do not cover, such as the depth of the stack, still has
+/// to hold in the run. A measure may also name what nothing else reaches.
+#[test]
+fn conform_runs_the_harness_and_keeps_what_a_measure_names() {
+    if !have_z3() {
+        return;
+    }
+    let spec = "(defn f [x : i64] -> i64 (:effects []) (:requires (>= x 0)) (:ensures (= result 0)))
+                (defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (f 300000))";
+    let deep = "(defn f [x : i64] -> i64 (:effects []) (:requires (>= x 0)) (:ensures (= result 0)) (:decreases x)
+                  (if (= x 0) 0 (+ 0 (f (- x 1)))))";
+    let o = conform("run-deep", spec, deep, ANY_LOAD);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(issue :kind run :error (error :kind stack"), "{}", o.stdout);
+    let named = format!("{} (defn h [x : i64] -> i64 x)", deep.replace("(:decreases x)", "(:decreases (h x))"));
+    let o = conform("measure-names", spec, &named, ANY_LOAD);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stdout.contains("(issue :kind proof :fn f :file impl") && o.stdout.contains(":vc (measure) :status unsupported"),
+        "{}",
+        o.stdout
+    );
+}
+
+#[test]
+fn conform_without_z3_fails_and_names_the_solver() {
+    let (s, i) = (source("conform-no-z3.spec.wrt", PICK_SPEC), source("conform-no-z3.impl.wrt", PICK_IMPL));
+    let o = output(Command::new(env!("CARGO_BIN_EXE_warrant")).args(["conform", &s, &i]).env("PATH", ""));
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(issue :kind solver :msg \"z3 not found on PATH\")"), "{}", o.stdout);
+}
+
+#[test]
+fn conform_exits_2_for_files_it_cannot_judge_and_names_the_file() {
+    if !have_z3() {
+        return;
+    }
+    let no_input = PICK_SPEC.replace("(< x 50)", "(< x 0)");
+    let no_harness = PICK_SPEC.lines().take(2).collect::<Vec<_>>().join("\n");
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("impl-parse", PICK_SPEC, "(defn f", "(error :kind parse", ".impl.wrt\")"),
+        ("impl-syntax", PICK_SPEC, "(defn f 1)", "(error :kind syntax", ".impl.wrt\")"),
+        ("impl-no-body", PICK_SPEC, "(defn f [x : i64] -> i64 (:effects []))", "defn f has no body", ".impl.wrt\")"),
+        ("impl-builtin", PICK_SPEC, "(defn sorted? [xs : (Vec i64)] -> Bool true)", "sorted? is a builtin name", ".impl.wrt\")"),
+        ("impl-twice", PICK_SPEC, "(defn g [] -> i64 1) (defn g [] -> i64 1)", "duplicate definition of g", ".impl.wrt\")"),
+        ("spec-parse", "(defn f", PICK_IMPL, "(error :kind parse", ".spec.wrt\")"),
+        ("spec-unbound", "(defn main [] -> i64 nope)", PICK_IMPL, "(error :kind unbound", ".spec.wrt\")"),
+        ("spec-no-input", &no_input, PICK_IMPL, "the requires of f admit no input", ".spec.wrt\")"),
+        ("spec-no-harness", &no_harness, PICK_IMPL, "a spec needs a harness", ".spec.wrt\")"),
+    ];
+    for (name, spec, imp, want, file) in cases {
+        let o = conform(&format!("exit2-{}", name), spec, imp, ANY_LOAD);
+        assert_eq!(o.code, 2, "{}: {}", name, o.stdout);
+        assert!(o.stdout.starts_with("(error ") && o.stdout.contains(want), "{}: {}", name, o.stdout);
+        assert!(o.stdout.trim_end().ends_with(file), "{}: {}", name, o.stdout);
+    }
+    let plain = source("conform-plain.wrt", PICK_SPEC);
+    let spec = source("conform-opts.spec.wrt", PICK_SPEC);
+    for (args, want) in [
+        (vec!["conform", &plain, &plain], "SPEC must end in .spec.wrt"),
+        (vec!["conform", &spec, &plain, "--load-max", "nan"], "--load-max must be a number"),
+        (vec!["conform", &spec, &plain, "--wait-s", "-1"], "--wait-s must be"),
+        (vec!["conform", &spec, &plain, "--attempts", "0"], "--attempts must be a positive integer"),
+        (vec!["conform", &spec, &plain, "-n", "1"], "unknown option -n for conform"),
+    ] {
+        let o = warrant(&args);
+        assert_eq!(o.code, 2, "{:?}: {}", args, o.stdout);
+        assert!(o.stdout.contains(want), "{:?}: {}", args, o.stdout);
+    }
+}
+
+/// The user's cache is one an agent can write to (D39).
+#[test]
+fn conform_uses_a_proof_cache_only_when_given_one() {
+    if !have_z3() {
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("conform-cache-{}", std::process::id()));
+    let (s, i) = (source("conform-cache.spec.wrt", PICK_SPEC), source("conform-cache.impl.wrt", PICK_IMPL));
+    let files = |d: &std::path::Path| std::fs::read_dir(d).map_or(0, |d| d.count());
+    let run = |opts: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warrant"));
+        cmd.args(["conform", &s, &i, "--load-max", "-1", "--attempts", "1"]).args(opts).env("XDG_CACHE_HOME", &dir);
+        assert_eq!(output(&mut cmd).code, 4);
+    };
+    run(&[]);
+    assert_eq!(files(&dir.join("warrant/proofs")), 0);
+    let own = dir.join("own");
+    run(&["--cache-dir", &own.to_string_lossy()]);
+    assert!(files(&own) > 0);
 }

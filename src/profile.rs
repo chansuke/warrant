@@ -208,6 +208,12 @@ pub fn cpu_ns() -> Option<u128> {
     Some(total)
 }
 
+/// The load average over the last minute, from Linux's `/proc/loadavg`.
+/// `None` where that is not there.
+pub fn load_average() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg").ok()?.split_whitespace().next()?.parse().ok()
+}
+
 pub fn ms(ns: u128) -> String {
     format!("{:.3}", ns as f64 / 1e6)
 }

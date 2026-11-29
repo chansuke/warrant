@@ -114,10 +114,13 @@ warrant check FILE
 warrant fmt   FILE [--to wisp|sexp]
 warrant bench FILE [-n N] [--contracts auto|runtime|off] [--no-typecheck] [--threads N] [--scaling]
 warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
-証明のオプション（check と、--contracts auto の run / bench）: --timeout-ms N --jobs N --cache-dir D --no-cache
+warrant conform SPEC IMPL [--threads N] [--load-max L] [--attempts N] [--wait-s N]
+証明のオプション（check、conform と、--contracts auto の run / bench）: --timeout-ms N --jobs N --cache-dir D --no-cache
 ```
 
-`0` 成功 / `1` 実行時・契約・エフェクト違反、check 失敗 / `2` 構文・ロード・使い方 / `3` 性能予算超過
+`0` 成功 / `1` 実行時・契約・エフェクト違反、check 失敗 / `2` 構文・ロード・使い方・仕様ファイルの誤り / `3` 性能予算超過 / `4` 有効な計測が取れない（`conform`）
+
+`conform` は、実装が仕様ファイルに従うかを判定する（M3-2、D35、M3_DESIGN §4〜§7）。出力は `(conform :status ok|failed|over-budget|inconclusive ...)` で、不合格の理由は `(issue :kind K :fn F :clause (ensures 0) :file spec|impl :at (line L col C) ...)` に並べる。証明キャッシュは `--cache-dir` を指定したときだけ使う（D39）
 
 `check` は型検査が通れば VC を生成して Z3 で証明する。出力は `(smt :status ok|failed :vcs N :proved P :failed F :unknown U :unsupported X :ms T :issues (...))` で、証明できなかった VC を `(vc :fn F :kind K :at (line L col C) :status failed :counterexample (xs [...]))` の形で列挙する。VC は `--jobs` 個（既定は論理コア数）の z3 を並列に動かして解く。結果は VC ごとにユーザーのキャッシュディレクトリ（既定 `~/.cache/warrant/proofs`、D23）にキャッシュし、`:cached C` と、今回ソルバにかけた関数 `:reproved (...)`、遅い順の3件 `:slowest ((fn kind ms) ...)` を出す。VC が1つでも failed なら終了コード 1。unknown（タイムアウト、既定 2 秒）と unsupported（入れ子のベクタなど）は失敗にしない。z3 が無ければ `(smt :status unavailable ...)`。再帰する関数は、`:decreases` で自分と、到達する再帰する関数すべての停止を証明できれば `:termination proved`、できなければ `:termination assumed`（D36、M3_DESIGN §5）
 

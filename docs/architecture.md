@@ -39,6 +39,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `src/verify.rs` | VC を並列にソルバに渡し（キャッシュ経由）、`(smt ...)` の集計を作る。結果から節ごとのレベルを決める `levels` と、再帰する関数の停止を判定する `termination` |
 | `src/contracts.rs` | 節ごとの検証レベル（proved / runtime-checked）の型と、モードから実行時に検査する節を決める `Checks` |
 | `src/spec.rs` | 仕様ファイル（D33）の検査。ハーネスと予算、義務の `:effects`、契約の式が呼ぶ関数（`structure`）と、仕様の VC と `requires` の充足可能性（`proofs`）。誤りは `:kind spec` |
+| `src/conform.rs` | 実装が仕様に従うかの判定（D35）: 名前と型の照合、判定のモジュールと精緻化の確認用の関数、証明の結果の判定。計測の手順と予算の判定（D38）。実行と出力は `main.rs` の `conform` |
 | `src/specdiff.rs` | 仕様差分ガード。節ごとの変更と判定（weakened / strengthened / refined / new）、精緻化の SMT 証明 |
 | `src/cache.rs` | VC 単位の証明キャッシュ（既定 `~/.cache/warrant/proofs`、キーはソルバの fingerprint とスクリプト） |
 | `src/ir.rs` | 実行用 IR。`Program::new` が `Module` をスロットの環境にコンパイルし、`Checks` が残す節だけを含める |
@@ -60,7 +61,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 |---|---|
 | Wisp 往復: 任意の正規形 `f` で `wisp::parse(&wisp::print_all(&f)) == f` | `tests/properties.rs` の `any_canonical_form_roundtrips_through_wisp_and_pretty`、`tests/m0.rs`、`wisp.rs` のテスト。新しい構文には往復テストを足す |
 | 出力はすべて S式。エラーは `(error :kind K :msg "..." ...)`。数値キーは単位付き（`-ms`）。usage だけは stderr | `tests/cli.rs` の `output`（すべての実行の stdout を `sexp::parse_output` で読む）、`print_writes_one_form_that_cannot_pass_for_another`（D43）、`every_error_kind_prints_one_sexp_and_exits_with_its_class`。ライブラリは `src/lib.rs` で `print_stdout` を禁じる |
-| 終了コード: 0 成功 / 1 実行時・契約・エフェクト・型 / 2 構文・ロード・使い方・仕様ファイルの誤り / 3 性能予算超過 / 101 内部エラー | `diag::ErrorKind::exit_code` と `tests/cli.rs` の `exit_class` |
+| 終了コード: 0 成功 / 1 実行時・契約・エフェクト・型 / 2 構文・ロード・使い方・仕様ファイルの誤り / 3 性能予算超過 / 4 有効な計測が取れない（`conform`） / 101 内部エラー | `diag::ErrorKind::exit_code`、`diag::EXIT_OVER_BUDGET`、`diag::EXIT_INCONCLUSIVE` と、`tests/cli.rs` の `exit_class` と `conform_*` |
 | i64 はラップしない。溢れたら `overflow` エラー | `tests/cli.rs` の overflow の例、`tests/runtime_diff.rs` |
 | エフェクト検査は推移的 | `tests/m0.rs` の `effect_leak_is_caught_transitively`、`effects.rs` のテスト |
 

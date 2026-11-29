@@ -34,14 +34,18 @@ pub struct VcResult {
 
 impl VcResult {
     pub fn to_sexp(&self) -> String {
-        let tail = match &self.status {
+        let cached = if self.cached { " :cached true" } else { "" };
+        format!("{} {}{} :ms {})", self.ob.head_sexp(), self.status_sexp(), cached, crate::profile::ms(self.ns))
+    }
+
+    /// `:status failed :counterexample (x 0)`
+    pub fn status_sexp(&self) -> String {
+        match &self.status {
             Status::Proved => ":status proved".to_string(),
             Status::Failed { model } => format!(":status failed :counterexample {}", counterexample_sexp(model)),
             Status::Unknown { reason } => format!(":status unknown :reason {}", crate::sexp::quote_str(reason)),
             Status::Unsupported { reason } => format!(":status unsupported :reason {}", crate::sexp::quote_str(reason)),
-        };
-        let cached = if self.cached { " :cached true" } else { "" };
-        format!("{} {}{} :ms {})", self.ob.head_sexp(), tail, cached, crate::profile::ms(self.ns))
+        }
     }
 }
 
