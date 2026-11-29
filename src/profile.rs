@@ -60,6 +60,13 @@ struct Span {
     credit: u128,
 }
 
+impl Span {
+    /// The self time of a call that took `wall_ns`.
+    fn self_ns(&self, wall_ns: u128) -> u128 {
+        (wall_ns + self.credit).saturating_sub(self.callees)
+    }
+}
+
 /// One fork's times, for `Profiler::merge`.
 pub struct ForkTimes {
     /// The open call's `callees` before the fork.
@@ -115,7 +122,7 @@ impl Profiler {
         self.span().callees += ns;
         if let Some(s) = self.fns.get_mut(name) {
             s.active -= 1;
-            s.self_ns += (ns + span.credit).saturating_sub(span.callees);
+            s.self_ns += span.self_ns(ns);
             if s.active == 0 {
                 s.incl_ns += ns;
             }
@@ -277,4 +284,39 @@ pub fn report(file: &str, status: &str, parse_ns: u128, run: &RunInfo<'_>, p: &P
     }
     s += "))";
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call that spent 10 ns in a callee, then forked: 100 ns of callees
+    /// and 30 of its own work before the split, and 100 and 40 after it.
+    #[test]
+    fn self_time_takes_in_own_work_on_both_sides_of_a_fork() {
+        let mut p = Profiler::new(true);
+        p.outer.callees = 10;
+        let before = p.callees();
+        let mut task = p.fork();
+        task.outer.callees = 100;
+        p.outer.callees += 100;
+        p.merge(task, &ForkTimes { before, wall_ns: 140, mine_ns: 130, theirs_ns: 140 });
+        assert_eq!((p.outer.callees, p.outer.credit), (150, 70));
+        // Outside the fork it took 5 ns of its own and 10 in the callee.
+        // Taking all 210 ns of callees off the 155 would leave none.
+        assert_eq!(p.outer.self_ns(155), 75);
+    }
+
+    /// A task that forks again hands on the credit of the inner fork.
+    #[test]
+    fn self_time_takes_in_own_work_of_nested_forks() {
+        let mut p = Profiler::new(true);
+        let mut task = p.fork();
+        let mut inner = task.fork();
+        inner.outer.callees = 20;
+        task.merge(inner, &ForkTimes { before: 0, wall_ns: 50, mine_ns: 30, theirs_ns: 50 });
+        // 30 ns of its own in each half of the inner fork, and 10 around it.
+        p.merge(task, &ForkTimes { before: 0, wall_ns: 60, mine_ns: 0, theirs_ns: 60 });
+        assert_eq!(p.outer.self_ns(60), 70);
+    }
 }
