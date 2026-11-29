@@ -31,13 +31,14 @@ when its code is gone or a test now catches the mistake on its own.
 
 ### Every output is an S-expression with the right exit code
 
-- Paths: `src/main.rs`, `src/diag.rs`, `src/profile.rs`, `src/specdiff.rs`
+- Paths: `src/main.rs`, `src/diag.rs`, `src/profile.rs`, `src/specdiff.rs`, `src/rt.rs`
 - Added lines: `println!|print!|ErrorKind::`
 - Check: All of stdout parses with `sexp::parse_output`, and human text goes
   only to stderr. `output` in `tests/cli.rs` checks each run of `warrant`, so
-  add a test there for a new command or option. A new error kind goes into `diag::ErrorKind` and into
-  `exit_class` in `tests/cli.rs`. A new option goes into the option tables in
-  `src/main.rs`.
+  add a test there for a new command or option. Text from a program is
+  quoted, so it cannot pass for a form of warrant's own. A new error kind
+  goes into `diag::ErrorKind` and into `exit_class` in `tests/cli.rs`. A new
+  option goes into the option tables in `src/main.rs`.
 - Incidents: #7 (a file without `main` exited 1), #8 (`--contrcts off` ran
   in auto mode and exited 0).
 
