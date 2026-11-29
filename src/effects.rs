@@ -106,7 +106,7 @@ impl Walker<'_> {
     fn function(&mut self, d: &FnDecl) -> Fx {
         self.env = d.params.iter().map(|p| (p.name.clone(), param_latent(Some(&p.ty), p.at, &p.name))).collect();
         let mut fx = Fx::new();
-        for c in d.spec.requires.iter().chain(&d.spec.decreases) {
+        for c in &d.spec.requires {
             union(&mut fx, self.eval(&c.expr));
         }
         for e in &d.body {

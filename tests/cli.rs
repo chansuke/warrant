@@ -221,6 +221,14 @@ fn termination_is_not_proved_for_functions_that_may_not_return() {
             "inside a lambda",
         ),
         ("in-requires", "(defn f [x : i64] -> Bool (:requires (f x)) (:decreases x) true)", 1, "in a requires clause"),
+        (
+            "contradictory-measure",
+            "(defn f [] -> i64
+               (:decreases (len (map (fn [x] (fold (fn [acc y] acc) false [x])) (range 9223372036854775807))))
+               (f))",
+            1,
+            ":kind decreases",
+        ),
         ("partial-measure", "(defn f [xs : (Vec i64)] -> i64 (:decreases (get xs 0)) (if (> (get xs 0) 0) (f [0]) 0))", 1, ":kind bounds"),
     ];
     for (name, src, code, want) in cases {
@@ -231,6 +239,120 @@ fn termination_is_not_proved_for_functions_that_may_not_return() {
         assert!(out.contains(want), "{}: no {:?} in {}", name, want, out);
         assert!(!out.contains(":reason \"\""), "{}: {}", name, out);
         assert!(out.matches("a recursive").count() <= 1, "{}: {}", name, out);
+    }
+}
+
+/// Facts that hold only where code runs, or only of real vectors, must not
+/// contradict each other elsewhere: `auto` would erase every check there.
+#[test]
+fn contradictory_facts_do_not_erase_checks() {
+    let bad = "(let [bad (rest (range 0))] (do (perm? (OP) (OP2)) 0))";
+    let cons = bad.replace("(OP)", "(cons 1 bad)").replace("(OP2)", "(cons 2 bad)");
+    let concat = bad.replace("(OP)", "(concat bad [1])").replace("(OP2)", "(concat bad [2])");
+    let perm = |clause: &str, body: &str| {
+        format!("(defn main [] -> (Vec i64) {} (:ensures (and (perm? result result) false)) (do {} [1]))", clause, body)
+    };
+    let huge = "(len (map (fn [x] (fold (fn [acc y] acc) false [x])) (range 9223372036854775807)))";
+    let wrapper = "(defn r [n : i64] -> (Vec i64) (:requires (>= n 0)) (:ensures (= (len result) n)) (range n))";
+    let cases = [
+        ("cons-body", perm("", &format!("(if false {} 0)", cons)), "contract"),
+        ("concat-body", perm("", &format!("(if false {} 0)", concat)), "contract"),
+        ("cons-measure", perm(&format!("(:decreases (if false {} 0))", cons), "0"), "contract"),
+        (
+            "nested-map",
+            "(defn h [x : (Vec i64)] -> i64 (:requires false) 1)
+             (defn main [] -> i64 (:ensures (= result 2)) (do (map (fn [x] (h x)) (rest [[1]])) 1))"
+                .to_string(),
+            "contract",
+        ),
+        (
+            "huge-in-callee-ensures",
+            format!("(defn f [] -> i64 (:ensures (>= {} 0)) 1) (defn main [] -> i64 (:ensures (= result 2)) (f))", huge),
+            "contract",
+        ),
+        (
+            "huge-call-in-callee-ensures",
+            format!(
+                "{} (defn f [] -> i64 (:ensures (>= (len (r 9223372036854775807)) 0)) 1)
+                 (defn main [] -> i64 (:ensures (= result 2)) (f))",
+                wrapper
+            ),
+            "contract",
+        ),
+        (
+            "huge-call-in-own-ensures",
+            format!("{} (defn main [] -> i64 (:ensures (>= (len (r 9223372036854775807)) 0) (= result 2)) 1)", wrapper),
+            "contract",
+        ),
+    ];
+    for (name, src, kind) in cases {
+        let o = warrant(&["run", &source(&format!("facts-{}.wrt", name), &src), "--no-cache", "--timeout-ms", "5000"]);
+        let forms = warrant::sexp::parse_output(&o.stdout).unwrap();
+        assert_eq!(forms.iter().filter_map(error_kind).collect::<Vec<_>>(), [kind], "{}: {}", name, o.stdout);
+    }
+}
+
+/// Each closure keeps the scope it was made in, which holds the closures
+/// before it. Copying those scopes doubles the work with each closure.
+#[test]
+fn many_closures_in_scope_do_not_blow_up() {
+    let binds: String = (0..200).map(|i| format!("g{} (fn [] 0) ", i)).collect();
+    for (name, src) in [
+        ("closures-body.wrt", format!("(defn main [] -> i64 (let [{}] (g199)))", binds)),
+        ("closures-measure.wrt", format!("(defn main [] -> i64 (:decreases (let [{}] (g199))) 0)", binds)),
+    ] {
+        let o = warrant(&["run", &source(name, &src), "--no-cache"]);
+        assert_eq!((o.code, o.stdout.trim()), (0, "(result 0)"), "{}", name);
+    }
+}
+
+/// A function that calls a function it is given returns if that one does.
+/// The one that does not return here is `g`, and it is not proved.
+#[test]
+fn termination_is_relative_to_function_arguments() {
+    if !have_z3() {
+        return;
+    }
+    let src = "(defn f [k : (Fn [] i64) n : i64] -> i64 (:decreases n) (if (> n 0) (f k (- n 1)) (k)))
+               (defn g [] -> i64 (:decreases 0) (f g 1))
+               (defn main [] -> i64 (g))";
+    let (code, proved, assumed, out) = termination("term-callback.wrt", src);
+    assert_eq!((code, proved, assumed), (0, vec!["f".to_string()], vec!["g".to_string()]), "{}", out);
+    assert!(out.contains("a recursive function used as a value"), "{}", out);
+}
+
+/// Nothing runs a measure, so a name in it is not a call, and it has no
+/// effects. One that cannot be used is reported even without recursion.
+#[test]
+fn a_measure_is_not_part_of_the_program_that_runs() {
+    if !have_z3() {
+        return;
+    }
+    let ghost = "(defn task [] -> i64 (:effects []))
+                 (defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) (:decreases (main)) (task))";
+    let (code, proved, assumed, out) = termination("ghost.spec.wrt", ghost);
+    assert_eq!((code, proved.len(), assumed.len()), (2, 0, 0), "{}", out);
+    assert!(out.contains("(vc :fn main :kind measure") && out.contains("measure VC of main is unsupported"), "{}", out);
+
+    let effects = "(defn f [n : i64] -> i64 (:effects []) (:decreases ((fn [g] (g n)) (fn [x] x))) (if (> n 0) (f (- n 1)) 0))
+                   (defn main [] -> i64 (:effects []) (f 2))";
+    let (code, proved, _, out) = termination("measure-effects.wrt", effects);
+    assert_eq!((code, proved), (0, vec!["f".to_string()]), "{}", out);
+    assert_eq!(warrant(&["run", &source("measure-effects-run.wrt", effects)]).stdout.trim(), "(result 0)");
+
+    // `k` in the first two is bound in the measure and holds data; the rest
+    // also use the parameter.
+    for (measure, ok) in [
+        ("(let [k n] k)", true),
+        ("((fn [k] k) n)", true),
+        ("(let [n (k n) k n] k)", false),
+        ("(let [k (k n)] k)", false),
+        ("(do (let [k n] k) (k n))", false),
+    ] {
+        let src = format!("(defn f [k : (Fn [i64] i64) n : i64] -> i64 (:decreases {}) (if (> n 0) (f k (- n 1)) 0))", measure);
+        let (_, proved, _, out) = termination("shadow.wrt", &src);
+        assert_eq!(proved.len(), ok as usize, "{}: {}", measure, out);
+        assert_eq!(out.contains("names a function"), !ok, "{}: {}", measure, out);
     }
 }
 

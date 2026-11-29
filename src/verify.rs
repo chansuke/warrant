@@ -165,28 +165,27 @@ fn call_sites(m: &Module) -> (Vec<Vec<ExprId>>, Vec<bool>) {
     (calls, uncovered)
 }
 
-/// For each recursive function, whether it is proved to return (`None` for
-/// the others). That takes a proved `decreases` VC at every recursive
-/// reference in it and in every recursive function it reaches: its partners
-/// in mutual recursion, and any it calls, whose `ensures` its own VCs
-/// assume. Like the other VCs, these rest on the contracts that are not
-/// proved being checked at run time. The obligations of a spec are taken to
-/// return.
+/// For each recursive function, whether it is proved to return if the
+/// functions passed to it do (`None` for the others). That takes a proved
+/// `decreases` VC at every recursive reference in it and in every recursive
+/// function it reaches: its partners in mutual recursion, and any it calls,
+/// whose `ensures` its own VCs assume. Like the other VCs, these rest on the
+/// contracts that are not proved being checked at run time. The obligations
+/// of a spec are taken to return.
 pub fn termination(m: &Module, results: &[VcResult]) -> Vec<Option<bool>> {
     let g = m.call_graph();
+    let proved = |r: &VcResult| r.status == Status::Proved;
     let decreases = |f: FnIdx| {
         let d = &m.fns[f];
-        let proved = |r: &VcResult| r.status == Status::Proved;
         d.spec.decreases.is_some()
             && results.iter().filter(|r| r.ob.fn_name == d.name && r.ob.site == Site::Decreases).all(proved)
-            && recursive_sites(d, &g.component(f)).iter().all(|s| {
+            && recursive_sites(m, &g, f).iter().all(|s| {
                 let mut vcs = results.iter().filter(|r| r.ob.expr == s.expr && matches!(r.ob.kind, VcKind::Decreases { .. })).peekable();
                 vcs.peek().is_some() && vcs.all(proved)
             })
     };
-    let recursive: Vec<bool> = (0..m.fns.len()).map(|f| g.recursive(f)).collect();
-    let fine: Vec<bool> = (0..m.fns.len()).map(|f| !recursive[f] || m.fns[f].is_obligation() || decreases(f)).collect();
-    (0..m.fns.len()).map(|f| recursive[f].then(|| g.reachable(f).iter().zip(&fine).all(|(reached, fine)| !reached || *fine))).collect()
+    let fine = g.all_reached(|f| !g.recursive(f) || m.fns[f].is_obligation() || decreases(f));
+    fine.into_iter().enumerate().map(|(f, fine)| g.recursive(f).then_some(fine)).collect()
 }
 
 pub fn levels(m: &Module, results: &[VcResult]) -> ClauseLevels {
