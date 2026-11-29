@@ -4,7 +4,8 @@
 //!
 //! Verification is modular: a call checks the callee's `:requires` and
 //! assumes its `:ensures`, recursive calls included, so results are partial
-//! correctness (termination is assumed). `perm?` compares occurrence counts
+//! correctness. `:decreases` adds VCs that recursion ends (D36), which
+//! `verify::termination` puts together. `perm?` compares occurrence counts
 //! (`cnt-VI`), defined for each vector operation the first time a `perm?`
 //! needs it. A construct with no encoding (nested vectors) becomes a fresh
 //! unconstrained constant; assuming something about it constrains nothing
@@ -12,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module};
+use crate::ast::{Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Type};
 use crate::builtin::Builtin;
 use crate::sexp::Pos;
 use crate::smt::{int_lit, quote_sym, sort, str_lit, vec_sort, COUNTS, I64_MIN, MAX_LEN, PRELUDE};
@@ -30,6 +31,11 @@ pub enum VcKind {
     Overflow,
     DivZero,
     Bounds,
+    /// The caller's measure is at least 0, and the callee's, for these
+    /// arguments, is smaller.
+    Decreases {
+        callee: String,
+    },
     /// The requires of a spec obligation contradict each other. Unlike the
     /// others, `proved` here is a defect of the spec (D35).
     Vacuous,
@@ -43,6 +49,7 @@ impl VcKind {
             VcKind::Overflow => "overflow",
             VcKind::DivZero => "div-zero",
             VcKind::Bounds => "bounds",
+            VcKind::Decreases { .. } => "decreases",
             VcKind::Vacuous => "vacuous",
         }
     }
@@ -54,6 +61,7 @@ impl VcKind {
             VcKind::Overflow => "overflow".into(),
             VcKind::DivZero => "div-zero".into(),
             VcKind::Bounds => "bounds".into(),
+            VcKind::Decreases { callee } => format!("decreases :callee {}", callee),
             VcKind::Vacuous => "vacuous".into(),
         }
     }
@@ -72,6 +80,7 @@ pub enum Site {
     Body,
     Requires(usize),
     Ensures(usize),
+    Decreases,
 }
 
 /// Where an obligation is attached: the call or clause expression.
@@ -107,10 +116,75 @@ impl Obligation {
     }
 }
 
+/// A reference from a recursive function to one of its component.
+pub struct RecursiveSite {
+    /// The call, or the function's name where it is used as a value.
+    pub expr: ExprId,
+    at: Pos,
+    callee: FnIdx,
+    /// Why no measure can be compared here, if so.
+    unsupported: Option<&'static str>,
+}
+
+/// Every reference from `d` to a function in `component`, found in the
+/// syntax, so one that symbolic execution never reaches (in a lambda nothing
+/// applies) is here too. Termination needs a proved VC at each.
+pub fn recursive_sites(d: &FnDecl, component: &[bool]) -> Vec<RecursiveSite> {
+    let mut out = Vec::new();
+    let in_requires = Some("a recursive call in a requires clause, which the measure may rely on");
+    let mut stack: Vec<(&Expr, Option<&'static str>)> = d.spec.requires.iter().map(|c| (&c.expr, in_requires)).collect();
+    stack.extend(d.spec.ensures.iter().map(|c| &c.expr).chain(&d.body).map(|e| (e, None)));
+    while let Some((e, unsupported)) = stack.pop() {
+        match &e.kind {
+            ExprKind::Call(head, args) if matches!(head.kind, ExprKind::Global(_)) => {
+                let ExprKind::Global(callee) = head.kind else { unreachable!() };
+                if component[callee] {
+                    out.push(RecursiveSite { expr: e.id, at: e.at, callee, unsupported });
+                }
+                stack.extend(args.iter().map(|a| (a, unsupported)));
+            }
+            ExprKind::Global(callee) if component[*callee] => {
+                let unsupported = Some("a recursive function used as a value");
+                out.push(RecursiveSite { expr: e.id, at: e.at, callee: *callee, unsupported });
+            }
+            ExprKind::Lambda(_, body) => {
+                let why = unsupported.or(Some("a recursive call inside a lambda"));
+                stack.extend(body.iter().map(|b| (b, why)));
+            }
+            _ => stack.extend(e.children().into_iter().map(|c| (c, unsupported))),
+        }
+    }
+    out
+}
+
+/// The measure of `d`, or why it cannot be used. Nothing checks a measure at
+/// run time, so it may not depend on a contract that could be wrong: it may
+/// not name a function, nor a parameter that holds one.
+fn measure(d: &FnDecl) -> Result<&Clause, String> {
+    let Some(c) = &d.spec.decreases else { return Err(format!("{} has no :decreases", d.name)) };
+    let mut stack = vec![&c.expr];
+    while let Some(e) = stack.pop() {
+        let function = match &e.kind {
+            ExprKind::Global(_) => true,
+            ExprKind::Local(n) => d.params.iter().any(|p| p.name == *n && matches!(p.ty, Type::Fn(..))),
+            _ => false,
+        };
+        if function {
+            return Err(format!("the :decreases of {} names a function; it may use builtins and parameters that are data", d.name));
+        }
+        stack.extend(e.children());
+    }
+    Ok(c)
+}
+
 pub fn generate(m: &Module, ty: &TypeInfo) -> Vec<Obligation> {
     let mut out = Vec::new();
-    for d in &m.fns {
+    let graph = m.fns.iter().any(|d| d.spec.decreases.is_some()).then(|| m.call_graph());
+    for (f, d) in m.fns.iter().enumerate() {
         let mut x = Exec::new(m, ty, d);
+        if let (Some(g), Some(_)) = (&graph, &d.spec.decreases) {
+            x.recursion = recursive_sites(d, &g.component(f));
+        }
         x.function(d);
         out.append(&mut x.out);
     }
@@ -169,6 +243,8 @@ impl<'a> Exec<'a> {
             perms: Vec::new(),
             approx: 0,
             all_defs: false,
+            recursion: Vec::new(),
+            measure: Err(String::new()),
         }
     }
 }
@@ -242,6 +318,12 @@ struct Exec<'a> {
     /// Assert every definition, not only those the goal needs. Leaving one
     /// out weakens the facts, which is sound for a proof but not for a model.
     all_defs: bool,
+    /// The sites that need a `decreases` VC. Empty without `:decreases`.
+    recursion: Vec<RecursiveSite>,
+    /// The function's own measure as an SMT term, with the facts that
+    /// evaluating it gave; or why it has none. The facts stay out of every
+    /// other VC, because nothing checks them at run time.
+    measure: Result<(String, Vec<String>), String>,
 }
 
 fn vs(t: &Ty) -> Option<&'static str> {
@@ -445,6 +527,7 @@ impl<'a> Exec<'a> {
     fn function(&mut self, d: &'a FnDecl) {
         let mut env = self.params(d);
         self.assume_requires(d, &mut env);
+        self.own_measure(d, &mut env);
         self.site = Site::Body;
         if d.is_obligation() {
             // A spec obligation: nothing to prove about a body. Its clauses
@@ -467,6 +550,54 @@ impl<'a> Exec<'a> {
             let g = self.eval(&c.expr, &mut env);
             self.require_value(VcKind::Ensures { index }, Origin::of(&c.expr), g);
         }
+    }
+
+    /// Evaluates the function's own measure, for the `decreases` VCs, and
+    /// emits the VCs of the sites where no measure can be compared.
+    fn own_measure(&mut self, d: &'a FnDecl, env: &mut Env<'a>) {
+        self.site = Site::Decreases;
+        if d.spec.decreases.is_none() {
+            return;
+        }
+        self.measure = measure(d).and_then(|c| {
+            let base = self.facts.len();
+            let v = self.eval(&c.expr, env);
+            let learned = self.facts.split_off(base);
+            match v {
+                V::T(t) => Ok((t, learned)),
+                _ => Err(format!("the :decreases of {} has no SMT encoding", d.name)),
+            }
+        });
+        let unsupported: Vec<_> =
+            self.recursion.iter().filter_map(|s| Some((s.callee, Origin { pos: s.at, expr: s.expr }, s.unsupported?))).collect();
+        for (callee, at, why) in unsupported {
+            let kind = VcKind::Decreases { callee: self.m.fns[callee].name.clone() };
+            self.obligation(kind, at, Goal::Unsupported(why.into()));
+        }
+    }
+
+    /// The `decreases` VC of the call at `at`, from what is known before
+    /// it: neither its requires nor its ensures are assumed yet.
+    fn decreases(&mut self, callee: FnIdx, args: &[V<'a>], at: Origin) {
+        if !self.emit || !self.recursion.iter().any(|s| s.expr == at.expr && s.unsupported.is_none()) {
+            return;
+        }
+        let d = &self.m.fns[callee];
+        let kind = VcKind::Decreases { callee: d.name.clone() };
+        let (own, c) = match (self.measure.clone(), measure(d)) {
+            (Ok(own), Ok(c)) => (own, c),
+            (Err(why), _) | (_, Err(why)) => return self.obligation(kind, at, Goal::Unsupported(why)),
+        };
+        let base = self.facts.len();
+        let mut env: Env<'a> = d.params.iter().map(|p| p.name.clone()).zip(args.iter().cloned()).collect();
+        match self.clause_formula(&c.expr, &mut env) {
+            V::T(next) => {
+                self.facts.extend(own.1);
+                self.require(kind, at, format!("(and (<= 0 {own}) (< {next} {own}))", own = own.0, next = next));
+            }
+            _ => self.obligation(kind, at, Goal::Unsupported(format!("the :decreases of {} has no SMT encoding", d.name))),
+        }
+        self.facts.truncate(base);
     }
 
     /// Declares the parameters, with their ranges as facts.
@@ -616,7 +747,10 @@ impl<'a> Exec<'a> {
                         let tys: Vec<Ty> = args.iter().map(|a| self.ty.of(a).clone()).collect();
                         self.builtin(*b, vals, &tys, &t, Origin::of(e))
                     }
-                    ExprKind::Global(i) => self.call_global(*i, vals, Origin::of(e), true),
+                    ExprKind::Global(i) => {
+                        self.decreases(*i, &vals, Origin::of(e));
+                        self.call_global(*i, vals, Origin::of(e), true)
+                    }
                     _ => {
                         let fv = self.eval(f, env);
                         let fty = self.ty.of(f).clone();
@@ -975,6 +1109,21 @@ mod tests {
         let Some(v) = verdicts(src) else { return };
         let div = v.iter().find(|(_, k, _)| k == "div-zero").expect("a div-zero VC");
         assert!(div.2.starts_with("failed"), "{:?}", v);
+    }
+
+    #[test]
+    fn facts_about_a_measure_stay_in_its_own_vcs() {
+        let src = "(defn f [x : i64] -> i64 (:ensures (> result 5)) (:decreases (fold (fn [a b] a) x [1]))
+                     (if (<= x 0) 0 (+ 1 (f (- x 1)))))";
+        let asserts_fold = |o: &Obligation| {
+            let Goal::Script(s) = &o.goal else { panic!("{:?}", o) };
+            s.lines().any(|l| l.starts_with("(assert") && l.contains("|fold "))
+        };
+        let obs = obligations(src);
+        let (measure, others): (Vec<_>, Vec<_>) = obs.iter().partition(|o| matches!(o.kind, VcKind::Decreases { .. }));
+        assert!(measure.len() == 1 && asserts_fold(measure[0]));
+        assert!(others.iter().any(|o| o.kind == VcKind::Ensures { index: 0 }));
+        assert!(!others.into_iter().any(asserts_fold));
     }
 
     #[test]

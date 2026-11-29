@@ -112,6 +112,9 @@ pub struct Spec {
     pub effects: Option<EffectSet>,
     pub requires: Vec<Clause>,
     pub ensures: Vec<Clause>,
+    /// The measure that shows recursion ends (D36). Only the VCs read it;
+    /// nothing evaluates it at run time.
+    pub decreases: Option<Clause>,
     pub budget: Option<Budget>,
 }
 
@@ -146,7 +149,7 @@ impl FnDecl {
 
     /// Body and clauses.
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        self.spec.requires.iter().chain(&self.spec.ensures).map(|c| &c.expr).chain(&self.body)
+        self.spec.requires.iter().chain(&self.spec.ensures).chain(&self.spec.decreases).map(|c| &c.expr).chain(&self.body)
     }
 
     /// Top-level functions this one refers to, called or passed as values.
@@ -170,25 +173,51 @@ impl Module {
         self.index.get(name).map(|&i| &self.fns[i])
     }
 
-    /// Whether each function can reach itself through the call graph. Their
-    /// termination is assumed, not proved, in M1.
-    pub fn recursive(&self) -> Vec<bool> {
-        let edges: Vec<Vec<FnIdx>> = self.fns.iter().map(FnDecl::callees).collect();
-        (0..self.fns.len())
-            .map(|start| {
-                let mut seen = vec![false; self.fns.len()];
-                let mut stack = edges[start].clone();
-                while let Some(i) = stack.pop() {
-                    if i == start {
-                        return true;
-                    }
-                    if !std::mem::replace(&mut seen[i], true) {
-                        stack.extend(&edges[i]);
-                    }
-                }
-                false
-            })
-            .collect()
+    pub fn call_graph(&self) -> CallGraph {
+        let out: Vec<Vec<FnIdx>> = self.fns.iter().map(FnDecl::callees).collect();
+        let mut into = vec![Vec::new(); out.len()];
+        for (f, callees) in out.iter().enumerate() {
+            for &g in callees {
+                into[g].push(f);
+            }
+        }
+        CallGraph { out, into }
+    }
+}
+
+/// Which functions refer to which, in bodies and clauses, by a call or as a
+/// value.
+pub struct CallGraph {
+    out: Vec<Vec<FnIdx>>,
+    into: Vec<Vec<FnIdx>>,
+}
+
+impl CallGraph {
+    /// The functions `f` reaches in one step or more, so `f` itself only if
+    /// it is recursive.
+    pub fn reachable(&self, f: FnIdx) -> Vec<bool> {
+        Self::walk(&self.out, f)
+    }
+
+    pub fn recursive(&self, f: FnIdx) -> bool {
+        self.reachable(f)[f]
+    }
+
+    /// The functions that `f` reaches and that reach `f`: its strongly
+    /// connected component if it is recursive, otherwise none.
+    pub fn component(&self, f: FnIdx) -> Vec<bool> {
+        self.reachable(f).into_iter().zip(Self::walk(&self.into, f)).map(|(a, b)| a && b).collect()
+    }
+
+    fn walk(edges: &[Vec<FnIdx>], start: FnIdx) -> Vec<bool> {
+        let mut seen = vec![false; edges.len()];
+        let mut stack = edges[start].clone();
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut seen[i], true) {
+                stack.extend(&edges[i]);
+            }
+        }
+        seen
     }
 }
 
@@ -308,6 +337,15 @@ impl Lowerer<'_> {
                     spec.ensures.push(Clause { expr: self.expr(e, esp)?, src: e.clone() });
                 }
                 self.scope.pop();
+            }
+            "decreases" => {
+                let (Some(e), 2) = (cl.get(1), cl.len()) else {
+                    return Err(syntax(sp.at, "write the measure as (:decreases E)"));
+                };
+                if spec.decreases.is_some() {
+                    return Err(syntax(sp.at, format!("{} has more than one :decreases", fname)));
+                }
+                spec.decreases = Some(Clause { expr: self.expr(e, &sp.kids[1])?, src: e.clone() });
             }
             "budget" => spec.budget = Some(budget(&cl[1..], &sp.kids[1..])?),
             other => return Err(syntax(sp.at, format!("unknown clause :{} in {}", other, fname))),
@@ -539,7 +577,12 @@ mod tests {
              (defn main [] -> Bool (even 4))",
         )
         .unwrap();
-        assert_eq!(m.recursive(), [true, true, true, false]);
+        let g = m.call_graph();
+        assert_eq!((0..4).map(|f| g.recursive(f)).collect::<Vec<_>>(), [true, true, true, false]);
+        assert_eq!(g.component(0), [true, true, false, false]);
+        assert_eq!(g.component(2), [false, false, true, false]);
+        assert_eq!(g.component(3), [false; 4]);
+        assert_eq!(g.reachable(3), [true, true, false, false]);
     }
 
     #[test]

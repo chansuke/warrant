@@ -23,7 +23,7 @@ impl Rng {
 }
 
 const SYMS: &[&str] = &["f", "x", "+", "-", "->", ":", ".", "a|b", "a\\b", "empty?", "%r", "defn", "if", "let", "fn", "é"];
-const KWS: &[&str] = &["requires", "ensures", "effects", "budget", "k"];
+const KWS: &[&str] = &["requires", "ensures", "effects", "budget", "decreases", "k"];
 const STRS: &[&str] = &["", "a b", "q\"q", "back\\slash", "line\nbreak", "tab\t", "ü", "\\u{41}"];
 const INTS: &[i64] = &[0, 1, -1, 42, i64::MIN, i64::MAX];
 

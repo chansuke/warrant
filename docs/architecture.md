@@ -36,7 +36,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `src/smt.rs` | SMT-LIB の語彙（前置き、ベクタのデータ型、`in64`、`tdiv`、`sorted-VI`、長さの上限） |
 | `src/vc.rs` | 記号実行による VC 生成。1つの `Obligation` が1つの完結したスクリプト |
 | `src/solver.rs` | `trait Solver` と `Z3`（`z3 -in` のサブプロセス、`get-value` で反例を読む） |
-| `src/verify.rs` | VC を並列にソルバに渡し（キャッシュ経由）、`(smt ...)` の集計を作る。結果から節ごとのレベルを決める `levels` |
+| `src/verify.rs` | VC を並列にソルバに渡し（キャッシュ経由）、`(smt ...)` の集計を作る。結果から節ごとのレベルを決める `levels` と、再帰する関数の停止を判定する `termination` |
 | `src/contracts.rs` | 節ごとの検証レベル（proved / runtime-checked）の型と、モードから実行時に検査する節を決める `Checks` |
 | `src/spec.rs` | 仕様ファイル（D33）の検査。ハーネスと予算、義務の `:effects`、契約の式が呼ぶ関数（`structure`）と、仕様の VC と `requires` の充足可能性（`proofs`）。誤りは `:kind spec` |
 | `src/specdiff.rs` | 仕様差分ガード。節ごとの変更と判定（weakened / strengthened / refined / new）、精緻化の SMT 証明 |

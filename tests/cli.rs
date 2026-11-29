@@ -107,6 +107,186 @@ fn msort_proves_every_clause() {
     assert!(o.stdout.contains("(gen :effects [] :inferred [] :requires 4 :ensures 1 :level proved"), "{}", o.stdout);
 }
 
+/// `check` on `src`: its exit code, the functions whose termination it
+/// proved, those it assumed, and its whole output.
+fn termination(name: &str, src: &str) -> (i32, Vec<String>, Vec<String>, String) {
+    let o = warrant(&["check", &source(name, src), "--no-cache"]);
+    let named = |tail: &str| {
+        let rows = o.stdout.lines().map(str::trim).filter(|l| l.trim_end_matches(')').ends_with(tail));
+        rows.filter_map(|l| l.strip_prefix('(')?.split(' ').next().map(String::from)).collect::<Vec<_>>()
+    };
+    let (proved, assumed) = (named(":termination proved"), named(":termination assumed"));
+    (o.code, proved, assumed, o.stdout)
+}
+
+#[test]
+fn decreases_proves_termination() {
+    if !have_z3() {
+        return;
+    }
+    let msort = std::fs::read_to_string("examples/msort.wrt").unwrap();
+    let measured = msort
+        .replace("(:requires (sorted? a) (sorted? b))", "(:requires (sorted? a) (sorted? b)) (:decreases (+ (len a) (len b)))")
+        .replace("(:ensures (sorted? result) (perm? result xs)", "(:decreases (len xs)) (:ensures (sorted? result) (perm? result xs)");
+    let mutual = "(defn even [n : i64] -> Bool (:requires (>= n 0)) (:decreases n) (if (= n 0) true (odd (- n 1))))
+                  (defn odd [n : i64] -> Bool (:requires (>= n 0)) (:decreases n) (if (= n 0) false (even (- n 1))))";
+    // The inner call of a nested recursion has returned when the outer one
+    // is made, so its ensures may show that the outer measure decreases.
+    let nested = "(defn f [n : i64] -> i64 (:requires (>= n 0)) (:ensures (>= result 0) (<= result n)) (:decreases n)
+                    (if (= n 0) 0 (f (f (- n 1)))))";
+    let own_lambda = "(defn f [xs : (Vec i64)] -> i64 (:decreases (len (map (fn [x] x) xs))) (if (empty? xs) 0 (f (rest xs))))";
+    let in_ensures = "(defn f [n : i64] -> i64 (:requires (>= n 0)) (:ensures (or (= n 0) (>= (f (- n 1)) 0))) (:decreases n) 0)";
+    for (name, src, want) in [
+        ("term-msort.wrt", measured.as_str(), &["merge", "msort"][..]),
+        ("term-mutual.wrt", mutual, &["even", "odd"]),
+        ("term-nested.wrt", nested, &["f"]),
+        ("term-lambda.wrt", own_lambda, &["f"]),
+        ("term-ensures.wrt", in_ensures, &["f"]),
+    ] {
+        let (_, proved, assumed, out) = termination(name, src);
+        assert_eq!((proved.as_slice(), assumed.len()), (want.iter().map(|s| s.to_string()).collect::<Vec<_>>().as_slice(), 0), "{}", out);
+    }
+    let (code, _, assumed, out) = termination("term-none.wrt", &msort);
+    assert_eq!((code, assumed), (0, vec!["merge".to_string(), "msort".into()]), "{}", out);
+}
+
+/// Each program has a function that never returns, or one that is outside
+/// what `:decreases` can prove. None may be reported as proved.
+#[test]
+fn termination_is_not_proved_for_functions_that_may_not_return() {
+    if !have_z3() {
+        return;
+    }
+    let cases: &[(&str, &str, i32, &str)] = &[
+        ("self", "(defn f [x : i64] -> i64 (:requires (>= x 0)) (:decreases x) (f x))", 1, ":kind decreases :callee f"),
+        // This one returns, but D36 wants a measure that stays at 0 or more.
+        (
+            "negative",
+            "(defn f [x : i64] -> i64 (:requires (> x -1000)) (:decreases x) (if (> x -999) (f (- x 1)) 0))",
+            1,
+            ":kind decreases :callee f",
+        ),
+        // The ensures of the call itself would contradict x != 0.
+        (
+            "own-ensures",
+            "(defn f [x : i64] -> i64 (:ensures (= result x) (= x 0)) (:decreases x) (if (= x 0) 0 (f x)))",
+            1,
+            ":kind decreases :callee f",
+        ),
+        // h never returns, so nothing contradicts its ensures.
+        (
+            "helper-in-measure",
+            "(defn h [x : i64] -> i64 (:ensures false) (h x))
+             (defn f [x : i64] -> i64 (:decreases (h x)) (f x))",
+            0,
+            "names a function",
+        ),
+        (
+            "function-parameter-in-measure",
+            "(defn h [x : i64] -> i64 (:ensures false) (h x))
+             (defn f [g : (Fn [i64] i64) x : i64] -> i64 (:decreases (g x)) (f (fn [y] (h y)) x))",
+            0,
+            "names a function",
+        ),
+        (
+            "calls-one-that-loops",
+            "(defn g [] -> i64 (:ensures false) (g))
+             (defn f [x : i64] -> i64 (:decreases x) (do (g) (f x)))",
+            0,
+            ":termination assumed",
+        ),
+        (
+            "other-of-the-component",
+            "(defn f [x : i64] -> i64 (:decreases x) (if (<= x 0) 0 (g (- x 1))))
+             (defn g [x : i64] -> i64 (:decreases x) (if (> x 100) (f (- x 1)) (g x)))",
+            1,
+            ":kind decreases :callee g",
+        ),
+        (
+            "partner-without-measure",
+            "(defn f [x : i64] -> i64 (:decreases x) (g x))
+             (defn g [x : i64] -> i64 (f x))",
+            0,
+            "g has no :decreases",
+        ),
+        ("as-a-value", "(defn f [x : i64] -> i64 (:decreases x) (let [g f] (g x)))", 0, "used as a value"),
+        ("in-a-map", "(defn f [x : i64] -> i64 (:decreases x) (len (map f [x])))", 0, "used as a value"),
+        ("in-a-lambda", "(defn f [x : i64] -> i64 (:decreases x) ((fn [y] (f y)) x))", 0, "inside a lambda"),
+        // A lambda nothing applies here is never executed symbolically.
+        (
+            "in-a-lambda-passed-on",
+            "(defn app [g : (Fn [i64] i64) x : i64] -> i64 (g x))
+             (defn f [x : i64] -> i64 (:decreases x) (app (fn [y] (f y)) x))",
+            0,
+            "inside a lambda",
+        ),
+        ("in-requires", "(defn f [x : i64] -> Bool (:requires (f x)) (:decreases x) true)", 1, "in a requires clause"),
+        ("partial-measure", "(defn f [xs : (Vec i64)] -> i64 (:decreases (get xs 0)) (if (> (get xs 0) 0) (f [0]) 0))", 1, ":kind bounds"),
+    ];
+    for (name, src, code, want) in cases {
+        let (got, proved, assumed, out) = termination(&format!("loops-{}.wrt", name), src);
+        assert!(proved.is_empty(), "{}: {}", name, out);
+        assert!(assumed.contains(&"f".to_string()), "{}: {}", name, out);
+        assert_eq!(got, *code, "{}: {}", name, out);
+        assert!(out.contains(want), "{}: no {:?} in {}", name, want, out);
+        assert!(!out.contains(":reason \"\""), "{}: {}", name, out);
+        assert!(out.matches("a recursive").count() <= 1, "{}: {}", name, out);
+    }
+}
+
+/// Without z3 there is no VC at all, which proves nothing.
+#[test]
+fn termination_is_assumed_without_z3() {
+    let src = source("term-no-z3.wrt", "(defn f [x : i64] -> i64 (:requires (>= x 0)) (:decreases x) (if (= x 0) 0 (f (- x 1))))");
+    let o = output(Command::new(env!("CARGO_BIN_EXE_warrant")).args(["check", &src, "--no-cache"]).env("PATH", ""));
+    assert!(o.stdout.contains("(smt :status unavailable") && o.stdout.contains(":termination assumed"), "{}", o.stdout);
+}
+
+/// Nothing evaluates a measure, so what it would assume must not reach any
+/// other VC: `auto` would erase a check on its strength.
+#[test]
+fn a_measure_adds_no_facts_to_other_vcs() {
+    if !have_z3() {
+        return;
+    }
+    let with = |clause: &str| {
+        format!(
+            "(defn h [x : i64] -> i64 (:requires (> x 0)) (:ensures (> result 100)) (if (> x 0) 101 0))
+             (defn f [x : i64] -> i64 {} (:ensures (> result 5)) (if (<= x 0) 0 (do (f (- x 1)) x)))
+             (defn main [] -> i64 (f 0))",
+            clause
+        )
+    };
+    for clause in ["(:decreases x)", "(:decreases (h x))", "(:decreases (fold (fn [a b] a) x [1]))"] {
+        let src = source("measure_facts.wrt", &with(clause));
+        let o = warrant(&["check", &src, "--no-cache"]);
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        assert!(o.stdout.contains("(vc :fn f :kind ensures :clause 0"), "{}", o.stdout);
+        let o = warrant(&["run", &src, "--no-cache"]);
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        assert!(o.stdout.contains("(error :kind contract"), "{}", o.stdout);
+    }
+}
+
+#[test]
+fn decreases_takes_one_i64_over_the_parameters() {
+    let f = |clause: &str| format!("(defn f [x : i64] -> i64 {} x)\n(defn main [] -> i64 (f 1))\n", clause);
+    for (clause, code, want) in [
+        ("(:decreases)", 2, "write the measure as (:decreases E)"),
+        ("(:decreases x x)", 2, "write the measure as (:decreases E)"),
+        ("(:decreases x) (:decreases x)", 2, "more than one :decreases"),
+        ("(:decreases result)", exit_class("unbound"), "unbound symbol `result`"),
+        ("(:decreases (> x 0))", 1, "a :decreases measure must be an i64: expected i64, got Bool"),
+    ] {
+        let o = warrant(&["run", &source("decreases-form.wrt", &f(clause))]);
+        assert_eq!(o.code, code, "{}", o.stdout);
+        assert!(o.stdout.contains(want), "{}", o.stdout);
+    }
+    // It is never evaluated: this one would divide by zero.
+    let o = warrant(&["run", &source("decreases-run.wrt", &f("(:decreases (/ x 0))")), "--contracts", "runtime"]);
+    assert_eq!((o.code, o.stdout.trim()), (0, "(result 1)"));
+}
+
 /// The `(smt ...)` line's `:cached` count and `:reproved` list.
 fn smt_cache_line(out: &str) -> (usize, String) {
     let line = out.lines().find(|l| l.trim_start().starts_with("(smt")).unwrap_or_else(|| panic!("{}", out));
@@ -554,6 +734,11 @@ fn defects_of_a_spec_exit_2_and_name_the_problem() {
             "needs (:budget (wall-ms N))",
         ),
         ("ill-typed", format!("{}{}", SPEC_OBLIGATION.replace("(> result x)", "(+ result x)"), SPEC_HARNESS), ":kind type"),
+        (
+            "obligation-with-a-measure",
+            format!("{}{}", SPEC_OBLIGATION.replace("(:effects [])", "(:effects []) (:decreases x)"), SPEC_HARNESS),
+            "f may not have :decreases",
+        ),
         (
             "contract-calls-obligation",
             format!("{}(defn g [] -> i64 (:effects []) (:ensures (= result (f 1))))\n{}", SPEC_OBLIGATION, SPEC_HARNESS),

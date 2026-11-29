@@ -325,7 +325,7 @@ fn check(path: &str, src: &Source, m: &Module, opts: &[String]) -> i32 {
         ms(src.parse_ns),
         if roundtrip_ok { "ok" } else { "fail" }
     );
-    let recursive = m.recursive();
+    let termination = verify::termination(m, proved.as_ref().map_or(&[], |(results, _)| results));
     for (i, d) in m.fns.iter().enumerate() {
         let declared = d.spec.effects.as_ref().map_or("undeclared".into(), ast::effects_sexp);
         s += &format!(
@@ -336,7 +336,11 @@ fn check(path: &str, src: &Source, m: &Module, opts: &[String]) -> i32 {
             d.spec.requires.len(),
             d.spec.ensures.len(),
             level_sexp(levels.as_ref(), i, d),
-            if recursive[i] { " :termination assumed" } else { "" }
+            match termination[i] {
+                Some(true) => " :termination proved",
+                Some(false) => " :termination assumed",
+                None => "",
+            }
         );
     }
     s += ")";

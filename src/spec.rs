@@ -50,6 +50,9 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         if d.is_obligation() && d.spec.effects.is_none() {
             out.push(spec_error(d.at, format!("{} needs (:effects [...])", d.name)));
         }
+        if let (true, Some(c)) = (d.is_obligation(), &d.spec.decreases) {
+            out.push(spec_error(c.expr.at, format!("{} may not have :decreases; the implementation chooses its measure", d.name)));
+        }
         let clauses = d.spec.requires.iter().chain(&d.spec.ensures);
         for c in clauses {
             for e in globals(&c.expr) {
