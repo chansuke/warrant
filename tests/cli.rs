@@ -1098,7 +1098,7 @@ fn conform_rejects_what_does_not_meet_the_spec() {
         ("wrong-body", PICK_SPEC, imp("(+ x 1))", "x)"), "(issue :kind proof :fn f :file impl"),
         // Nothing calls f, and its contract has the text of the spec.
         ("wrong-body-not-called", &uncalled, imp("(+ x 1))", "x)"), "(issue :kind proof :fn f"),
-        ("unsafe-body", PICK_SPEC, imp("(+ x 1))", "(do (/ 1 (- x 7)) (+ x 1)))"), ":vc (div-zero) :status failed :counterexample (x 7)"),
+        ("div-zero-body", PICK_SPEC, imp("(+ x 1))", "(do (/ 1 (- x 7)) (+ x 1)))"), ":vc (div-zero) :status failed :counterexample (x 7)"),
         ("unsupported", PICK_SPEC, imp("(+ x 1))", "(do (get [[1]] 0) (+ x 1)))"), ":vc (bounds) :status unsupported"),
         (
             "loops",
