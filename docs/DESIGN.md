@@ -50,7 +50,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 | D18 | 組み込み `(all? pred xs)` を足す。仕様で全要素を語るときに使い、SMT では添字の全称量化になる | 実行できるので、証明できなければ実行時検査に戻せる（段階的検証 D6 と整合）。2026-11-19 ユーザー確認済み |
 | D19 | `=` は同じ型の値どうしだけを比較でき、関数どうしの比較は型エラー | M0 は関数どうしなら常に false を返していた。意味のない比較を型で拒否する。2026-11-19 ユーザー確認済み |
 | D20 | `--no-typecheck` は型検査だけを省略し、静的なエフェクト検査は `run` / `bench` の前に必ず行う | エフェクトは権限と安全性の仕組み（D4）で、型の都合で外せないほうがよい。検査は 0.02 ms 程度で、省略する理由がない |
-| D21 | SMT ではベクタの長さを `0 <= len <= 2^59` と仮定する | ランタイムは `isize::MAX` バイトを超えて `value::Value`（32 バイト。M1 のインタプリタでは 24 バイト）を確保できないので、実際の上限は `isize::MAX / size_of::<Value>()`、約 2.9×10^17。長さ2つの和が i64 に収まり、`(+ (len a) (len b))` のオーバーフローを証明できる。上限が実装と矛盾しないことを `value.rs` のテストで確かめる（M2-7 で `eval.rs` から移した） |
+| D21 | SMT ではベクタの長さを `0 <= len <= 2^59` と仮定する。新しい値の上限は、必ず実行される本体の評価でだけ仮定し、契約の式と `:decreases` の評価では仮定しない（証明した節は省かれ、`:decreases` は実行しないので、長すぎるベクタを作っても止まらない。M3-2 で変更） | ランタイムは `isize::MAX` バイトを超えて `value::Value`（32 バイト。M1 のインタプリタでは 24 バイト）を確保できないので、実際の上限は `isize::MAX / size_of::<Value>()`、約 2.9×10^17。長さ2つの和が i64 に収まり、`(+ (len a) (len b))` のオーバーフローを証明できる。上限が実装と矛盾しないことを `value.rs` のテストで確かめる（M2-7 で `eval.rs` から移した） |
 | D22 | spec-diff の精緻化の証明は、古い契約を持ち新しい関数を呼ぶだけの合成関数 `%refines-f` を VC 生成器にかけて行う | 呼び出しの requires の VC が「古い requires ⇒ 新しい requires」、ensures の VC が「古い requires ∧ 新しい ensures ⇒ 古い ensures」になる。SMT の符号化を2つ持たずに済む。節が呼ぶ補助関数は新しい版で解決する（補助関数の契約も変わった場合は近似） |
 | D23 | 証明キャッシュの既定の置き場所は `$XDG_CACHE_HOME/warrant/proofs`（無ければ `~/.cache/warrant/proofs`）。プロジェクト内の `.warrant/cache/` は `--cache-dir` で明示したときだけ使う（D15 の置き場所を変更） | キャッシュの proved は実行時検査を外す根拠になる。ソースと一緒に配られたキャッシュを読むと、偽のエントリで契約違反が素通りする（再現テストあり） |
 | D24 | 括弧の入れ子は 1000 段まで。超えたら構文エラー（終了コード 2） | 型検査・VC 生成・評価はどれも木を再帰でたどる。制限がないと 100 万段の入力でスタックが溢れてプロセスごと落ちる |
@@ -65,7 +65,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 | D33 | 仕様は別ファイル `X.spec.wrt` に書き、対の実装は `X.impl.wrt`。本体のない `defn` は義務（シグネチャ、必須の `:effects`、`:requires`、`:ensures`）、本体のある `defn` はハーネスと補助関数の固定のコード。本体のない `defn` は仕様ファイルでだけ許す。仕様の契約の式は組み込みと固定のコードだけを呼べる（M3_DESIGN.md §1） | 人間が承認する仕様と、証明のためにエージェントが足す補題を別のファイルに分ける。`defn` の構文をそのまま使い、構文を2つ持たない。契約の式から実装の関数を指せないので、承認した式の意味を実装が変えられない。2026-11-28 ユーザー承認 |
 | D34 | 計測の入口は仕様ファイルの固定の `main`（ハーネス）。`conform` は仕様の固定のコードと実装をつないだモジュールの `main` を測り、計測の前にすべての節を実行時に検査して1回実行する（§2） | 実装の `main` を測ると、入力を小さくする・定数を返す実装が予算を通る。結果は証明で照合し、実行時の検査は SMT の符号化の誤りに対する二重の検査にする。2026-11-28 ユーザー承認 |
 | D35 | 「従う」の意味: 義務の関数をすべて同じシグネチャで定義し、固定のコードの名前を定義しない。`:effects` は仕様の部分集合、仕様の requires ⇒ 実装の requires、仕様の requires ∧ 実装の ensures ⇒ 仕様の ensures（D22 の精緻化の証明）。ハーネスとすべての義務を起点に到達する関数の VC（契約、本体の安全性、呼び出しの requires、停止）がすべて proved で、`unknown`、`unsupported`、z3 がないことは不合格。`requires` を持つ関数を値として使うことも不合格（§4） | `check` の終了コード 0 は「failed がない」だけで、証明が揃ったことを意味しない。値として渡すと呼び出し箇所の VC がなく、前提が実行時の検査に残る。2026-11-28 ユーザー承認 |
-| D36 | 停止性は新しい節 `(:decreases E)` で証明する。呼び出しグラフ（呼び出しと関数値の参照）の強連結成分の中の呼び出しごとに `E >= 0` と `E' < E` の VC を出す。成分の関数を値として渡す、ラムダから呼ぶ再帰は `unsupported`。減少の VC はその呼び出しの `ensures` を仮定しない。`check` は `:decreases` のない再帰を今までどおり `:termination assumed` とし、`conform` は不合格にする（§5。§9 の未決事項を閉じる） | 部分正しさとハーネスの実行だけでは、計測しない入力で停止しない実装が通る（M3-5 の手口）。msort は `len` の和で減ることを示せる。2026-11-28 ユーザー承認 |
+| D36 | 停止性は新しい節 `(:decreases E)` で証明する。呼び出しグラフ（呼び出しと関数値の参照）の強連結成分の中の呼び出しごとに `E >= 0` と `E' < E` の VC を出す。成分の関数を値として渡す、ラムダから呼ぶ再帰は `unsupported`。減少の VC はその呼び出しの `ensures` を仮定しない。E では定義した関数と関数型の引数を使えず（`measure` の VC が `unsupported`）、E から得た事実はほかの VC で使わない。関数を引数に取る関数の `proved` は、渡された関数が停止する場合の停止を表す。`requires` の中の再帰は `unsupported`。`:termination proved` には、到達する再帰する関数すべての停止の証明が要る。`check` は `:decreases` のない再帰を今までどおり `:termination assumed` とし、`conform` は不合格にする（§5。§9 の未決事項を閉じる） | 部分正しさとハーネスの実行だけでは、計測しない入力で停止しない実装が通る（M3-5 の手口）。msort は `len` の和で減ることを示せる。2026-11-28 ユーザー承認 |
 | D37 | `conform` の終了コード: 0 適合、1 不適合、2 SPEC / IMPL の構文・ロード・仕様ファイル自体の誤り、3 予算超過、4 有効な計測が取れない、101 内部エラー。4 は新しいコード。仕様ファイルの型・エフェクトの誤りは `:kind type` などのまま終了コード 2（§4.5、§6） | 予算超過と計測の失敗を分けないと、ループは実装を直すべきか測り直すべきかを区別できない。2026-11-28 ユーザー承認 |
 | D38 | 予算の計測の手順: 判定するマシン1台、全コア、ウォームアップ1回と 10 回の median。計測の前後のロードアベレージ（1分値）がコア数の 1/4 以下なら有効、無効なら 30 秒待って3回まで測り直し、取れなければ終了コード 4（§7） | M2 の計測では、ほかの作業の負荷で数値が揺れた。揺れた計測で合否を決めない。2026-11-28 ユーザー承認 |
 | D39 | 信頼の境界: エージェントが書けるのは実装ファイルだけ。判定はベースのコミットからビルドした `warrant` と仕様で行い、`conform` は既定で証明キャッシュを使わない（`--cache-dir` で判定専用のものを明示したときだけ使う）。GitHub の認証はエージェントに渡さない。マージの根拠は M3-4 で保護したワークフローの判定だけ（§8） | 同じユーザーで動くエージェントは、仕様、ツール、D23 のユーザーのキャッシュを書き換えられる。手元の分離は誤りを防ぐもので、悪意は防げない。2026-11-28 ユーザー承認 |
@@ -81,6 +81,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
   (:effects [io ...])        ; 省略 = M0 では未検査。[] = 純粋
   (:requires EXPR ...)       ; 事前条件
   (:ensures EXPR ...)        ; 事後条件。result が戻り値に束縛される
+  (:decreases EXPR)          ; 再帰が停止することを示す i64 の式。実行時には評価しない（D36）
   (:budget (wall-ms N))      ; main のみ bench で評価
   BODY ...)
 ```
@@ -118,13 +119,13 @@ warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
 
 `0` 成功 / `1` 実行時・契約・エフェクト違反、check 失敗 / `2` 構文・ロード・使い方 / `3` 性能予算超過
 
-`check` は型検査が通れば VC を生成して Z3 で証明する。出力は `(smt :status ok|failed :vcs N :proved P :failed F :unknown U :unsupported X :ms T :issues (...))` で、証明できなかった VC を `(vc :fn F :kind K :at (line L col C) :status failed :counterexample (xs [...]))` の形で列挙する。VC は `--jobs` 個（既定は論理コア数）の z3 を並列に動かして解く。結果は VC ごとにユーザーのキャッシュディレクトリ（既定 `~/.cache/warrant/proofs`、D23）にキャッシュし、`:cached C` と、今回ソルバにかけた関数 `:reproved (...)`、遅い順の3件 `:slowest ((fn kind ms) ...)` を出す。VC が1つでも failed なら終了コード 1。unknown（タイムアウト、既定 2 秒）と unsupported（入れ子のベクタなど）は失敗にしない。z3 が無ければ `(smt :status unavailable ...)`。再帰する関数は `:termination assumed`（停止性は証明しない）
+`check` は型検査が通れば VC を生成して Z3 で証明する。出力は `(smt :status ok|failed :vcs N :proved P :failed F :unknown U :unsupported X :ms T :issues (...))` で、証明できなかった VC を `(vc :fn F :kind K :at (line L col C) :status failed :counterexample (xs [...]))` の形で列挙する。VC は `--jobs` 個（既定は論理コア数）の z3 を並列に動かして解く。結果は VC ごとにユーザーのキャッシュディレクトリ（既定 `~/.cache/warrant/proofs`、D23）にキャッシュし、`:cached C` と、今回ソルバにかけた関数 `:reproved (...)`、遅い順の3件 `:slowest ((fn kind ms) ...)` を出す。VC が1つでも failed なら終了コード 1。unknown（タイムアウト、既定 2 秒）と unsupported（入れ子のベクタなど）は失敗にしない。z3 が無ければ `(smt :status unavailable ...)`。再帰する関数は、`:decreases` で自分と、到達する再帰する関数すべての停止を証明できれば `:termination proved`、できなければ `:termination assumed`（D36、M3_DESIGN §5）
 
 `check` は `.spec.wrt` / `.spec.wisp` のファイルを仕様ファイルとして読み（M3-1）、最後に `(spec :status ok|invalid :issues (...))` を出す。ハーネスと予算、義務の `:effects`、契約の式が呼ぶ関数を調べ、仕様の VC がすべて proved であること（unknown、unsupported、z3 がないことも誤り）と、義務の `requires` を満たす入力があること（`vacuous` の VC が反例を持つ）を確かめる。義務の関数は `:level obligation`。仕様ファイルの誤りは人間が直すもので、どれも終了コード 2。種別は `:kind spec` で、型、エフェクト、往復の誤りは通常の `check` と同じ種別のまま出す
 
 `run` と `bench` の既定は `--contracts auto`。実行前に VC を証明し（キャッシュ経由）、証明できた節は実行時に検査しない。`ensures` の節は、節そのものと節の式の境界・オーバーフローの VC がすべて proved なら省く。`requires` の節は、すべての呼び出し箇所で VC が proved なら省く。値として渡される関数、ラムダの中で呼ばれる関数、`main` の `requires` は常に検査する。`--no-contracts` は `--contracts off` と同じ。出力は `(contracts auto :checked 2 :erased 12 :verify-ms 1.3)`。`check` の関数ごとの行は `:level proved|runtime-checked|unspecified :clauses (requires [...] ensures [...])`
 
-`spec-diff` は2つの版を節ごとに比べる（M1-7）。`:ensures` の削除・変更、`:requires` の追加・変更、`:effects` の拡大・削除、`:budget` の緩和・削除、型シグネチャの変更、関数の削除を `:verdict weakened` とし、1つでもあれば終了コード 1。本体だけの変更は `(impl (f :body changed))` に別に出す（エージェントだけでマージしてよい範囲）。z3 があれば、ensures / requires の変更について「古い requires ⇒ 新しい requires」と「古い requires ∧ 新しい ensures ⇒ 古い ensures」を証明し、示せた変更は `refined` として弱体化から外す（`--no-smt` で省略）
+`spec-diff` は2つの版を節ごとに比べる（M1-7）。`:ensures` の削除・変更、`:requires` の追加・変更、`:effects` の拡大・削除、`:budget` の緩和・削除、型シグネチャの変更、関数の削除を `:verdict weakened` とし、1つでもあれば終了コード 1。本体と `:decreases` だけの変更は `(impl (f :body changed))` `(impl (f :decreases changed))` に別に出す（エージェントだけでマージしてよい範囲）。z3 があれば、ensures / requires の変更について「古い requires ⇒ 新しい requires」と「古い requires ∧ 新しい ensures ⇒ 古い ensures」を証明し、示せた変更は `refined` として弱体化から外す（`--no-smt` で省略）
 
 `run --report` は実行の内訳を S式で出す。`(hot ...)` は関数ごとの呼び出し回数、`:incl-ms`（外側の呼び出しだけで数えた包含時間。複数スレッドでも壁時計）、`:self-ms`（呼び出し先を除いた時間。契約の評価を含む。複数スレッドでは fork の待ち時間を除き、すべてのスレッドでその関数自身のコードが使った時間を足すので `:incl-ms` を超えうる）。`(run ...)` の `(threads N) (forks K)` は使ったスレッド数と fork した回数、`(cpu-ms X)` は Linux で測れたときだけ出るプロセスの CPU 時間（D30）。`bench --scaling` は 1, 2, 4, … と `--threads N` のスレッド数をラウンドごとに順番を変えて測り、`(scaling (threads 1 :median-ms T1 :cpu-ms C :forks 0) (threads 2 :median-ms T2 :cpu-ms C :forks K :speedup S :efficiency E) ...)` を出す。`:cpu-ms` はウォームアップを除いた各回のプロセス全体の CPU 時間の平均で、ほかのプールのワーカーがスリープに入るまでの時間も含み、測れないときは出さない。`:forks` は最後の回の fork の数。すべてのプールを同時に立てておくので、約 2N 本のスレッドを使う。`:speedup` は同じランタイムの1スレッドの median との比、`:efficiency` はそれをスレッド数で割ったもの。`:budget` はいちばん多いスレッド数の median で判定する（D31）。`(clauses ...)` は実行時に検査した節ごとの回数と時間で、節の番号は `check` の `:clauses` と同じ。`(builtins ...)` は組み込み関数ごとの呼び出し回数。外からの計測には `scripts/bench-compare.sh`（基準リビジョンと交互に bench を取り median を比べる）と `scripts/flamegraph.sh`（perf と inferno）を使う
 
@@ -161,7 +162,7 @@ warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
 
 ## 9. 未決事項
 
-- 停止性: D36 で `(:decreases ...)` を入れる（M3）。それまでは `:termination assumed`
+- 停止性: D36 の `(:decreases ...)` で証明する（M3-2）。証明していない再帰は `:termination assumed`
 - `perm?` は D25 で `concat` `cons` `rest` `slice` を経るものまで証明できる。`map` `filter` を経るものや、帰納法が要る多重集合の性質（補題をエージェントに書かせる仕組み）は未決。誤った `perm?` がリテラルと比べる形だと、Z3 は反例を作れず unknown を返す
 - `fold` の結果は不透明（アキュムレータに不変条件を書く手段がない）。`(:invariant ...)` のような節を足すか、再帰で書かせるか
 - 型システムの範囲（多相、ユーザー定義型、所有権／一意性を型に出すか）

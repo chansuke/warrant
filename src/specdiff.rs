@@ -2,7 +2,8 @@
 //! clause and flags every change that could let a weaker implementation
 //! through: a dropped or changed `:ensures`, a new or changed `:requires`,
 //! wider `:effects`, a looser `:budget`, a changed signature, a removed
-//! function. Body-only changes are listed apart; those an agent may merge.
+//! function. Changes to bodies and `:decreases` are listed apart; those an
+//! agent may merge.
 //!
 //! When the pre/postconditions changed, a solver may show the new contract
 //! refines the old one (old requires => new requires, and old requires and
@@ -51,6 +52,8 @@ pub struct Diff {
     pub spec: Vec<SpecChange>,
     /// Functions whose body changed with their spec unchanged or not.
     pub bodies: Vec<String>,
+    /// Functions whose `:decreases` changed.
+    pub measures: Vec<String>,
 }
 
 impl Diff {
@@ -66,6 +69,9 @@ impl Diff {
         s += ")\n  (impl";
         for b in &self.bodies {
             s += &format!("\n    ({} :body changed)", b);
+        }
+        for f in &self.measures {
+            s += &format!("\n    ({} :decreases changed)", f);
         }
         s += &format!(")\n  (status {}))", if self.weakened() { "weakened" } else { "ok" });
         s
@@ -89,6 +95,7 @@ fn signature(d: &FnDecl) -> String {
 pub fn diff(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
     let mut spec = Vec::new();
     let mut bodies = Vec::new();
+    let mut measures = Vec::new();
     let change = |f: &str, clause, change, verdict, detail: String| SpecChange { fn_name: f.to_string(), clause, change, verdict, detail };
     for o in &old.fns {
         if new.get(&o.name).is_none() {
@@ -103,6 +110,10 @@ pub fn diff(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
         };
         if n.body_src != o.body_src {
             bodies.push(n.name.clone());
+        }
+        let measure = |d: &FnDecl| d.spec.decreases.as_ref().map(|c| c.src.clone());
+        if measure(o) != measure(n) {
+            measures.push(n.name.clone());
         }
         let same_signature = signature(o) == signature(n);
         if !same_signature {
@@ -161,7 +172,7 @@ pub fn diff(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
             _ => {}
         }
     }
-    Diff { spec, bodies }
+    Diff { spec, bodies, measures }
 }
 
 /// Proves the new contract of `old.name` refines `old`'s, by verifying a
@@ -232,6 +243,18 @@ mod tests {
         assert!(d.spec.is_empty());
         assert_eq!(d.bodies, ["f"]);
         assert!(!d.weakened());
+    }
+
+    #[test]
+    fn a_changed_measure_is_an_implementation_change() {
+        let measured = BASE.replace(" (:budget", " (:decreases x) (:budget");
+        for (old, new) in [(BASE, measured.as_str()), (&measured, BASE), (&measured, &measured.replace("decreases x", "decreases 1"))] {
+            let d = diff(&module(old), &module(new), None);
+            assert!(d.spec.is_empty() && d.bodies.is_empty());
+            assert_eq!(d.measures, ["f"]);
+            assert!(d.to_sexp("a", "b").contains("(impl\n    (f :decreases changed))"), "{}", d.to_sexp("a", "b"));
+        }
+        assert!(diff(&module(&measured), &module(&measured), None).measures.is_empty());
     }
 
     #[test]

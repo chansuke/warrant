@@ -187,6 +187,10 @@ impl Infer<'_> {
             let t = self.infer(&c.expr, &mut env)?;
             self.expect(&Ty::Bool, &t, c.expr.at, "a :requires clause must be Bool")?;
         }
+        if let Some(c) = &d.spec.decreases {
+            let t = self.infer(&c.expr, &mut env)?;
+            self.expect(&Ty::I64, &t, c.expr.at, "a :decreases measure must be an i64")?;
+        }
         if let Some(last) = d.body.last() {
             let body_ty = self.infer_seq(&d.body, &mut env)?;
             self.expect(&ret, &body_ty, last.at, &format!("{} returns the wrong type", d.name))?;

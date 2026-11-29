@@ -112,6 +112,9 @@ pub struct Spec {
     pub effects: Option<EffectSet>,
     pub requires: Vec<Clause>,
     pub ensures: Vec<Clause>,
+    /// The measure that shows recursion ends (D36). Only the VCs read it;
+    /// nothing evaluates it at run time.
+    pub decreases: Option<Clause>,
     pub budget: Option<Budget>,
 }
 
@@ -144,7 +147,7 @@ impl FnDecl {
         self.body.is_empty()
     }
 
-    /// Body and clauses.
+    /// Body and contract clauses: what can run, so not the measure.
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
         self.spec.requires.iter().chain(&self.spec.ensures).map(|c| &c.expr).chain(&self.body)
     }
@@ -170,25 +173,87 @@ impl Module {
         self.index.get(name).map(|&i| &self.fns[i])
     }
 
-    /// Whether each function can reach itself through the call graph. Their
-    /// termination is assumed, not proved, in M1.
-    pub fn recursive(&self) -> Vec<bool> {
-        let edges: Vec<Vec<FnIdx>> = self.fns.iter().map(FnDecl::callees).collect();
-        (0..self.fns.len())
-            .map(|start| {
-                let mut seen = vec![false; self.fns.len()];
-                let mut stack = edges[start].clone();
-                while let Some(i) = stack.pop() {
-                    if i == start {
-                        return true;
-                    }
-                    if !std::mem::replace(&mut seen[i], true) {
-                        stack.extend(&edges[i]);
-                    }
+    pub fn call_graph(&self) -> CallGraph {
+        CallGraph::new(self.fns.iter().map(FnDecl::callees).collect())
+    }
+}
+
+/// Which functions refer to which, in bodies and contracts, by a call or as
+/// a value, and the strongly connected components of that graph.
+pub struct CallGraph {
+    edges: Vec<Vec<FnIdx>>,
+    component: Vec<usize>,
+    /// Members of each component. Every component comes after the others it
+    /// reaches.
+    components: Vec<Vec<FnIdx>>,
+}
+
+impl CallGraph {
+    /// Tarjan's algorithm, with its own stack: a chain of calls can be as
+    /// long as the program.
+    fn new(edges: Vec<Vec<FnIdx>>) -> CallGraph {
+        const NONE: usize = usize::MAX;
+        let n = edges.len();
+        let (mut order, mut low, mut component) = (vec![NONE; n], vec![0; n], vec![NONE; n]);
+        let (mut components, mut open, mut visited) = (Vec::new(), Vec::new(), 0);
+        for root in 0..n {
+            if order[root] != NONE {
+                continue;
+            }
+            // Functions being visited, each with its next edge to follow.
+            let mut path = vec![(root, 0)];
+            while let Some((f, next)) = path.last_mut() {
+                let f = *f;
+                if *next == 0 {
+                    (order[f], low[f]) = (visited, visited);
+                    visited += 1;
+                    open.push(f);
                 }
-                false
-            })
-            .collect()
+                if let Some(&g) = edges[f].get(*next) {
+                    *next += 1;
+                    if order[g] == NONE {
+                        path.push((g, 0));
+                    } else if component[g] == NONE {
+                        low[f] = low[f].min(order[g]);
+                    }
+                    continue;
+                }
+                path.pop();
+                if let Some(&(caller, _)) = path.last() {
+                    low[caller] = low[caller].min(low[f]);
+                }
+                if low[f] == order[f] {
+                    let start = open.iter().rposition(|&g| g == f).expect("f stays open until its component closes");
+                    let members = open.split_off(start);
+                    for &g in &members {
+                        component[g] = components.len();
+                    }
+                    components.push(members);
+                }
+            }
+        }
+        CallGraph { edges, component, components }
+    }
+
+    /// Whether `f` and `g` are in one component: each reaches the other, or
+    /// they are the same function.
+    pub fn same_component(&self, f: FnIdx, g: FnIdx) -> bool {
+        self.component[f] == self.component[g]
+    }
+
+    /// Whether `f` can reach itself.
+    pub fn recursive(&self, f: FnIdx) -> bool {
+        self.components[self.component[f]].len() > 1 || self.edges[f].contains(&f)
+    }
+
+    /// For each function, whether `ok` holds for it and all it reaches.
+    pub fn all_reached(&self, ok: impl Fn(FnIdx) -> bool) -> Vec<bool> {
+        let mut fine: Vec<bool> = Vec::with_capacity(self.components.len());
+        for (c, members) in self.components.iter().enumerate() {
+            let reached = |f: &FnIdx| self.edges[*f].iter().all(|g| self.component[*g] == c || fine[self.component[*g]]);
+            fine.push(members.iter().all(|f| ok(*f) && reached(f)));
+        }
+        self.component.iter().map(|c| fine[*c]).collect()
     }
 }
 
@@ -308,6 +373,15 @@ impl Lowerer<'_> {
                     spec.ensures.push(Clause { expr: self.expr(e, esp)?, src: e.clone() });
                 }
                 self.scope.pop();
+            }
+            "decreases" => {
+                let (Some(e), 2) = (cl.get(1), cl.len()) else {
+                    return Err(syntax(sp.at, "write the measure as (:decreases E)"));
+                };
+                if spec.decreases.is_some() {
+                    return Err(syntax(sp.at, format!("{} has more than one :decreases", fname)));
+                }
+                spec.decreases = Some(Clause { expr: self.expr(e, &sp.kids[1])?, src: e.clone() });
             }
             "budget" => spec.budget = Some(budget(&cl[1..], &sp.kids[1..])?),
             other => return Err(syntax(sp.at, format!("unknown clause :{} in {}", other, fname))),
@@ -539,7 +613,43 @@ mod tests {
              (defn main [] -> Bool (even 4))",
         )
         .unwrap();
-        assert_eq!(m.recursive(), [true, true, true, false]);
+        let g = m.call_graph();
+        assert_eq!((0..4).map(|f| g.recursive(f)).collect::<Vec<_>>(), [true, true, true, false]);
+        assert!(g.same_component(0, 1) && !g.same_component(0, 2) && !g.same_component(0, 3));
+        assert_eq!(g.all_reached(|f| f != 1), [false, false, true, false]);
+        assert_eq!(g.all_reached(|f| f != 3), [true, true, true, false]);
+    }
+
+    #[test]
+    fn components_match_reachability() {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..500 {
+            let n = 1 + next(8);
+            let edges: Vec<Vec<FnIdx>> = (0..n).map(|_| (0..next(3)).map(|_| next(n)).collect()).collect();
+            let mut reach = vec![vec![false; n]; n];
+            for (f, row) in reach.iter_mut().enumerate() {
+                let mut stack = edges[f].clone();
+                while let Some(g) = stack.pop() {
+                    if !std::mem::replace(&mut row[g], true) {
+                        stack.extend(&edges[g]);
+                    }
+                }
+            }
+            let bad = next(n);
+            let g = CallGraph::new(edges.clone());
+            let fine = g.all_reached(|f| f != bad);
+            for a in 0..n {
+                assert_eq!(g.recursive(a), reach[a][a], "{:?}", edges);
+                assert_eq!(fine[a], a != bad && !reach[a][bad], "{:?}", edges);
+                for (b, from_b) in reach.iter().enumerate() {
+                    assert_eq!(g.same_component(a, b), a == b || (reach[a][b] && from_b[a]), "{:?}", edges);
+                }
+            }
+        }
     }
 
     #[test]
