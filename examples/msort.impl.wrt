@@ -1,0 +1,95 @@
+(defn lower-bound [xs : (Vec i64) pivot : i64 start : i64 end : i64] -> i64
+  (:effects [])
+  (:requires (<= 0 start) (<= start end) (<= end (len xs))
+             (or (= start 0) (<= (get xs (- start 1)) pivot))
+             (or (= end (len xs)) (<= pivot (get xs end))))
+  (:ensures (<= start result) (<= result end)
+            (or (= result 0) (<= (get xs (- result 1)) pivot))
+            (or (= result (len xs)) (<= pivot (get xs result))))
+  (:decreases (- end start))
+  (if (= start end)
+      start
+      (let [middle (+ start (/ (- end start) 2))]
+        (if (< (get xs middle) pivot)
+            (lower-bound xs pivot (+ middle 1) end)
+            (lower-bound xs pivot start middle)))))
+
+; Use a linear merge only below the recursion depth limit.
+(defn merge-small [left : (Vec i64) right : (Vec i64) lower : i64 upper : i64] -> (Vec i64)
+  (:effects [])
+  (:requires (sorted? left) (sorted? right)
+             (<= (len left) (- 131072 (len right)))
+             (or (empty? left)
+                 (and (<= lower (get left 0)) (<= (get left (- (len left) 1)) upper)))
+             (or (empty? right)
+                 (and (<= lower (get right 0)) (<= (get right (- (len right) 1)) upper))))
+  (:ensures (sorted? result)
+            (perm? result (concat left right))
+            (= (len result) (+ (len left) (len right)))
+            (or (empty? result)
+                (and (<= lower (get result 0)) (<= (get result (- (len result) 1)) upper))))
+  (:decreases (+ (len left) (len right)))
+  (if (empty? left)
+      right
+      (if (empty? right)
+          left
+          (let [x (get left 0) y (get right 0)]
+            (if (<= x y)
+                (cons x (merge-small (rest left) right x upper))
+                (cons y (merge-small left (rest right) y upper)))))))
+
+; The two merged partitions account for every element of both inputs.
+(defn join-partitions [first : (Vec i64) second : (Vec i64)
+                       middle : i64 split : i64
+                       before : (Vec i64) after : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  (:requires (<= 0 middle) (<= middle (len first))
+             (<= 0 split) (<= split (len second))
+             (perm? before (concat (slice first 0 middle) (slice second 0 split)))
+             (perm? after (concat (slice first middle (len first)) (slice second split (len second)))))
+  (:ensures (perm? result (concat first second))
+            (= result (concat before after)))
+  (concat before after))
+
+(defn merge [left : (Vec i64) right : (Vec i64) lower : i64 upper : i64] -> (Vec i64)
+  (:effects [])
+  (:requires (sorted? left) (sorted? right)
+             (<= (len left) (- 9223372036854775807 (len right)))
+             (or (empty? left)
+                 (and (<= lower (get left 0)) (<= (get left (- (len left) 1)) upper)))
+             (or (empty? right)
+                 (and (<= lower (get right 0)) (<= (get right (- (len right) 1)) upper))))
+  (:ensures (sorted? result)
+            (perm? result (concat left right))
+            (= (len result) (+ (len left) (len right)))
+            (or (empty? result)
+                (and (<= lower (get result 0)) (<= (get result (- (len result) 1)) upper))))
+  (:decreases (+ (len left) (len right)))
+  (if (empty? left)
+      right
+      (if (empty? right)
+          left
+          (if (<= (+ (len left) (len right)) 131072)
+              (merge-small left right lower upper)
+              ; Split the longer input at its midpoint and partition the other at that value.
+              (let [left-longer (>= (len left) (len right))
+                    first (if left-longer left right)
+                    second (if left-longer right left)
+                    middle (/ (len first) 2)
+                    pivot (get first middle)
+                    split (lower-bound second pivot 0 (len second))]
+                (join-partitions first second middle split
+                                 (merge (slice first 0 middle) (slice second 0 split) lower pivot)
+                                 (merge (slice first middle (len first)) (slice second split (len second)) pivot upper)))))))
+
+(defn msort [xs : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  (:ensures (sorted? result) (perm? result xs) (= (len result) (len xs)))
+  (:decreases (len xs))
+  (let [size (len xs)]
+    (if (<= size 1)
+        xs
+        (let [middle (/ size 2)]
+          (merge (msort (slice xs 0 middle))
+                 (msort (slice xs middle size))
+                 -9223372036854775808 9223372036854775807)))))
