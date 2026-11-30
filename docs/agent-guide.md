@@ -40,7 +40,11 @@ name of a builtin or special form. You may call the fixed code.
 - `(map f v)`, `(fold f init v)`, `(filter f v)`, `(all? f v)`.
 - `(sorted? v)`: ascending, equal neighbors allowed. `(perm? v w)`: the same
   elements, each as often, in any order.
-- There are no loops; use recursion. Calls deeper than 200,000 are an error.
+- There are no loops; use recursion. Calls nested deeper than 200,000 are an
+  error, and a plain tail call nests too. One form does not nest: a function
+  whose last step is `(cons x (f ...))`, where `f` is the function itself,
+  as long as its `:ensures` is not checked at run time. The judge checks no
+  `:ensures` of yours at run time, so there this form has no depth limit.
 - Pure calls among the arguments of one call may run in parallel.
 
 ## What must be proved
