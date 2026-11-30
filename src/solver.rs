@@ -1,6 +1,7 @@
 //! SMT solvers behind one trait (D14). Scripts are plain SMT-LIB2 text, so a
 //! different solver only needs another `Solver` implementation.
 
+use crate::sexp::quote_str;
 use crate::types::Ty;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -85,24 +86,29 @@ impl Session {
         self.stdin.flush()
     }
 
-    /// One response: a bare word (`sat`) or a balanced S-expression.
+    /// One response: a bare word (`sat`) or a balanced S-expression. A
+    /// parenthesis in a string or a quoted symbol does not count.
     fn read(&mut self) -> std::io::Result<String> {
         let mut out = String::new();
         let mut depth = 0i32;
+        let mut quote = None;
         loop {
             let mut line = String::new();
             if self.stdout.read_line(&mut line)? == 0 {
                 return Ok(out);
             }
             for c in line.chars() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
+                match (quote, c) {
+                    (Some(q), c) if q == c => quote = None,
+                    (Some(_), _) => {}
+                    (None, '"' | '|') => quote = Some(c),
+                    (None, '(') => depth += 1,
+                    (None, ')') => depth -= 1,
+                    (None, _) => {}
                 }
             }
             out += &line;
-            if depth <= 0 && !out.trim().is_empty() {
+            if depth <= 0 && quote.is_none() && !out.trim().is_empty() {
                 return Ok(out.trim().to_string());
             }
         }
@@ -127,6 +133,9 @@ impl Drop for Session {
 /// Renders an SMT value (`4`, `(- 4)`, `true`, `"s"`) as Warrant syntax.
 fn atom_value(v: &str) -> String {
     let v = v.trim();
+    if let Some(s) = crate::smt::str_value(v) {
+        return quote_str(&s);
+    }
     match v.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
         Some(n) => format!("-{}", n.trim()),
         None => v.to_string(),
@@ -195,7 +204,9 @@ impl Z3 {
 
 impl Solver for Z3 {
     fn fingerprint(&self) -> String {
-        format!("{} -t:{}", self.version, self.timeout_ms)
+        // `model:2` sets apart cached counterexamples whose strings are in
+        // Warrant's syntax from older ones, which are not.
+        format!("{} -t:{} model:2", self.version, self.timeout_ms)
     }
 
     fn check(&self, script: &str, inputs: &[(String, Ty)]) -> std::io::Result<Outcome> {

@@ -1,0 +1,30 @@
+(defn merge-sorted [left : (Vec i64) right : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  (:requires (sorted? left) (sorted? right))
+  (:ensures (sorted? result)
+            (perm? result (concat left right))
+            (= (len result) (len (concat left right)))
+            ; The next emitted value is one of the remaining input heads.
+            (or (empty? result)
+                (and (not (empty? left)) (= (get result 0) (get left 0)))
+                (and (not (empty? right)) (= (get result 0) (get right 0)))))
+  (:decreases (len (concat left right)))
+  (if (empty? left)
+      right
+      (if (empty? right)
+          left
+          (let [first-left (get left 0) first-right (get right 0)]
+            (if (<= first-left first-right)
+                (cons first-left (merge-sorted (rest left) right))
+                (cons first-right (merge-sorted left (rest right))))))))
+
+(defn msort [xs : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  (:ensures (sorted? result) (perm? result xs) (= (len result) (len xs)))
+  (:decreases (len xs))
+  (let [size (len xs)]
+    (if (<= size 1)
+        xs
+        (let [middle (/ size 2)]
+          (merge-sorted (msort (slice xs 0 middle))
+                        (msort (slice xs middle size)))))))

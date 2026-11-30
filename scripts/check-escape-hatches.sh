@@ -30,6 +30,7 @@ rules=(
   $'code\t*.rs\t(^|[^A-Za-z_])unsafe([^A-Za-z_]|$)\tWarrant has no unsafe code. Find a safe way; if there is none, record the decision in the Decision Log of docs/DESIGN.md first.'
   $'code\t*.sh\t#[[:space:]]*shellcheck[[:space:]]+disable=[A-Z0-9,]+[[:space:]]*$\tSay why after the directive: `# shellcheck disable=SC2016 # the backticks are literal`.'
   $'code\t*verify\t#[[:space:]]*shellcheck[[:space:]]+disable=[A-Z0-9,]+[[:space:]]*$\tSay why after the directive: `# shellcheck disable=SC2016 # the backticks are literal`.'
+  $'code\t*agent-loop\t#[[:space:]]*shellcheck[[:space:]]+disable=[A-Z0-9,]+[[:space:]]*$\tSay why after the directive: `# shellcheck disable=SC2016 # the backticks are literal`.'
 )
 
 # The comment part of LINE in FILE, empty when it has none. A `#` that
@@ -37,7 +38,7 @@ rules=(
 comment_of() { # FILE LINE
   case $1 in
   *.rs | *.lean | *.tla) [[ $2 == *//* ]] && printf '%s' "//${2#*//}" ;;
-  *.sh | */verify | *.toml | *.yml | *.nix)
+  *.sh | */verify | */agent-loop | *.toml | *.yml | *.nix)
     [[ $2 =~ (^|[[:space:]])#([^[!]|$) ]] && printf '%s' "#${2#*#}"
     ;;
   esac

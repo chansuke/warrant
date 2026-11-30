@@ -71,6 +71,23 @@ fn have_z3() -> bool {
     warrant::solver::Z3::find_for_test(2000).is_some()
 }
 
+/// A counterexample is in Warrant's syntax: z3 writes `"` as `""` and other
+/// characters as `\\u{..}`, and prints a backslash as it is.
+#[test]
+fn a_string_in_a_counterexample_is_a_warrant_string() {
+    if !have_z3() {
+        return;
+    }
+    for (i, lit) in [r#""\\""#, r#""a\"b(""#, r#""\n\t;é""#, r#""\\u{41}""#].into_iter().enumerate() {
+        let src = format!("(defn f [s : Str] -> Str (:effects []) (:ensures (not (= s {}))) s)\n", lit);
+        let o = warrant(&["check", &source(&format!("string_model_{}.wrt", i), &src), "--no-cache"]);
+        assert!(o.code == 1 && o.stdout.contains(&format!(":counterexample (s {})", lit)), "{}: {}", lit, o.stdout);
+    }
+    let src = r#"(defn f [v : (Vec Str)] -> i64 (:effects []) (:requires (= (len v) 1)) (:ensures (not (= (get v 0) "\\"))) 0)"#;
+    let o = warrant(&["check", &source("string_model_vec.wrt", src), "--no-cache"]);
+    assert!(o.stdout.contains(r#":counterexample (v ["\\"])"#), "{}", o.stdout);
+}
+
 #[test]
 fn examples_pass_check() {
     if !have_z3() {
