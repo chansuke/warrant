@@ -200,12 +200,19 @@ const HOT: usize = 5;
 /// CPU time used so far by the threads of this process that are alive, from
 /// Linux's `/proc/self/task/*/schedstat`. `None` where that is not there.
 pub fn cpu_ns() -> Option<u128> {
-    let mut total = 0;
+    let mut total = None;
     for task in std::fs::read_dir("/proc/self/task").ok()? {
-        let stat = std::fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
-        total += stat.split_whitespace().next()?.parse::<u128>().ok()?;
+        // A thread that ended after it was listed has no file to read.
+        let Ok(stat) = std::fs::read_to_string(task.ok()?.path().join("schedstat")) else { continue };
+        total = Some(total.unwrap_or(0) + stat.split_whitespace().next()?.parse::<u128>().ok()?);
     }
-    Some(total)
+    total
+}
+
+/// The load average over the last minute, from Linux's `/proc/loadavg`.
+/// `None` where that is not there.
+pub fn load_average() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg").ok()?.split_whitespace().next()?.parse().ok()
 }
 
 pub fn ms(ns: u128) -> String {
@@ -305,6 +312,30 @@ mod tests {
         // Outside the fork it took 5 ns of its own and 10 in the callee.
         // Taking all 210 ns of callees off the 155 would leave none.
         assert_eq!(p.outer.self_ns(155), 75);
+    }
+
+    /// A thread can end between the listing and the read of its time.
+    #[test]
+    fn cpu_time_is_read_while_threads_end() {
+        if cpu_ns().is_none() {
+            return;
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let missing = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::scope(|s| {
+                            s.spawn(|| ());
+                        });
+                    }
+                });
+            }
+            let missing = (0..2000).filter(|_| cpu_ns().is_none()).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            missing
+        });
+        assert_eq!(missing, 0);
     }
 
     /// A task that forks again hands on the credit of the inner fork.

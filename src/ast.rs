@@ -61,6 +61,20 @@ impl Expr {
             }
         }
     }
+
+    /// Calls `f` on each function this expression names.
+    pub fn for_each_global(&mut self, f: &mut impl FnMut(&mut FnIdx)) {
+        match &mut self.kind {
+            ExprKind::Global(g) => f(g),
+            ExprKind::VecLit(v) | ExprKind::Do(v) | ExprKind::And(v) | ExprKind::Or(v) | ExprKind::Lambda(_, v) => {
+                v.iter_mut().for_each(|e| e.for_each_global(f));
+            }
+            ExprKind::If(c, t, e) => [c, t, e].into_iter().for_each(|e| e.for_each_global(f)),
+            ExprKind::Let(bs, body) => bs.iter_mut().map(|(_, e)| e).chain(body).for_each(|e| e.for_each_global(f)),
+            ExprKind::Call(g, args) => std::iter::once(&mut **g).chain(args).for_each(|e| e.for_each_global(f)),
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Builtin(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +145,7 @@ pub struct FnDecl {
     pub source: Sexp,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Module {
     /// Source order.
     pub fns: Vec<FnDecl>,

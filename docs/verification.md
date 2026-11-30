@@ -31,7 +31,7 @@ when its code is gone or a test now catches the mistake on its own.
 
 ### Every output is an S-expression with the right exit code
 
-- Paths: `src/main.rs`, `src/diag.rs`, `src/profile.rs`, `src/specdiff.rs`, `src/rt.rs`
+- Paths: `src/main.rs`, `src/diag.rs`, `src/profile.rs`, `src/specdiff.rs`, `src/conform.rs`, `src/rt.rs`
 - Added lines: `println!|print!|ErrorKind::`
 - Check: All of stdout parses with `sexp::parse_output`, and human text goes
   only to stderr. `output` in `tests/cli.rs` checks each run of `warrant`, so

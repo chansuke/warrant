@@ -73,6 +73,11 @@ impl ErrorKind {
     }
 }
 
+/// The exit codes of a verdict that is not an error (D7, D37): the program
+/// is right but over its budget, and no measurement of it counts.
+pub const EXIT_OVER_BUDGET: i32 = 3;
+pub const EXIT_INCONCLUSIVE: i32 = 4;
+
 impl std::fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())

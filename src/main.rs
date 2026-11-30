@@ -8,8 +8,10 @@
 use std::time::Instant;
 use warrant::ast::{self, Module};
 use warrant::cache::Cache;
+use warrant::conform::{self, Issue, Judged, Protocol};
 use warrant::contracts::{Checks, ClauseLevels, Level, Mode};
 use warrant::diag::{Diag, ErrorKind};
+use warrant::diag::{EXIT_INCONCLUSIVE, EXIT_OVER_BUDGET};
 use warrant::ir::Program;
 use warrant::profile::{self, ms, RunInfo};
 use warrant::rt::{Interp, Pool};
@@ -52,7 +54,12 @@ const USAGE: &str = "usage: warrant <command> FILE [options]
                                                  --scaling: time 1, 2, 4, ... and N threads in turn;
                                                  the pools stay up together, about 2N threads
   spec-diff OLD NEW [--no-smt] [--timeout-ms N]  list spec changes; exit 1 if a contract was weakened
-Proof options (check, and run/bench with --contracts auto, the default):
+  conform SPEC IMPL [--threads N] [--load-max L] [--attempts N] [--wait-s N]
+                                                 judge whether IMPL conforms to the spec file SPEC: exit 0 if so,
+                                                 1 if not, 3 over the budget, 4 if the load average stayed above L
+                                                 (default: cores / 4) in N attempts (3), --wait-s (30) apart;
+                                                 no proof cache unless --cache-dir is given
+Proof options (check, conform, and run/bench with --contracts auto, the default):
   --timeout-ms N (per VC, default 2000)  --jobs N (default: all cores)  --no-cache
   --cache-dir D (default: $XDG_CACHE_HOME/warrant/proofs or ~/.cache/warrant/proofs)
 --threads N (default: all cores, at most 1024) runs calls of pure functions in parallel; 1 runs on one thread.
@@ -67,6 +74,7 @@ const RUN_OPTS: &[(&str, bool)] =
 const BENCH_OPTS: &[(&str, bool)] =
     &[("-n", true), ("--contracts", true), ("--no-contracts", false), ("--no-typecheck", false), ("--threads", true), ("--scaling", false)];
 const FMT_OPTS: &[(&str, bool)] = &[("--to", true)];
+const CONFORM_OPTS: &[(&str, bool)] = &[("--threads", true), ("--load-max", true), ("--attempts", true), ("--wait-s", true)];
 const SPEC_DIFF_OPTS: &[(&str, bool)] = &[("--no-smt", false), ("--timeout-ms", true)];
 
 fn known_opts(cmd: &str) -> Vec<(&'static str, bool)> {
@@ -75,9 +83,10 @@ fn known_opts(cmd: &str) -> Vec<(&'static str, bool)> {
         "bench" => BENCH_OPTS,
         "fmt" => FMT_OPTS,
         "spec-diff" => SPEC_DIFF_OPTS,
+        "conform" => CONFORM_OPTS,
         _ => &[],
     };
-    let proof: &[(&str, bool)] = if matches!(cmd, "run" | "check" | "bench") { PROOF_OPTS } else { &[] };
+    let proof: &[(&str, bool)] = if matches!(cmd, "run" | "check" | "bench" | "conform") { PROOF_OPTS } else { &[] };
     own.iter().chain(proof).copied().collect()
 }
 
@@ -101,7 +110,7 @@ fn check_opts(cmd: &str, opts: &[String]) -> Result<(), i32> {
 /// Each option with its value, read the way `check_opts` reads them, so a
 /// value that looks like an option (`--cache-dir --scaling`) stays a value.
 fn parsed(opts: &[String]) -> Vec<(&str, Option<&str>)> {
-    let tables = [PROOF_OPTS, RUN_OPTS, BENCH_OPTS, FMT_OPTS, SPEC_DIFF_OPTS];
+    let tables = [PROOF_OPTS, RUN_OPTS, BENCH_OPTS, FMT_OPTS, SPEC_DIFF_OPTS, CONFORM_OPTS];
     let takes_value = |o: &str| tables.iter().flat_map(|t| t.iter()).any(|(name, v)| *name == o && *v);
     let mut out = Vec::new();
     let mut i = 0;
@@ -147,19 +156,22 @@ struct Source {
 }
 
 fn read_forms(path: &str) -> Result<Source, i32> {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return Err(error(ErrorKind::Io, &e.to_string())),
-    };
+    parse_file(path).map_err(|(error, kind)| {
+        println!("{}", error);
+        kind.exit_code()
+    })
+}
+
+/// The forms of a file, or the `(error ...)` to print and its kind.
+fn parse_file(path: &str) -> Result<Source, (String, ErrorKind)> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| (format!("(error :kind {} :msg {})", ErrorKind::Io, quote_str(&e.to_string())), ErrorKind::Io))?;
     let t = Instant::now();
     let r = if path.ends_with(".wisp") { wisp::parse_spanned(&src) } else { sexp::parse_all_spanned(&src) };
     let parse_ns = t.elapsed().as_nanos();
     match r {
         Ok((forms, spans)) => Ok(Source { forms, spans, parse_ns }),
-        Err(e) => {
-            println!("{}", e.to_sexp());
-            Err(ErrorKind::Parse.exit_code())
-        }
+        Err(e) => Err((e.to_sexp(), ErrorKind::Parse)),
     }
 }
 
@@ -529,7 +541,7 @@ fn bench(path: &str, m: &Module, opts: &[String]) -> i32 {
         let over = median as f64 / 1e6 > limit;
         s += &format!("\n  (budget :wall-ms {} :median-ms {} :status {})", limit, ms(median), if over { "exceeded" } else { "ok" });
         if over {
-            code = 3;
+            code = EXIT_OVER_BUDGET;
         }
     }
     s += ")";
@@ -576,20 +588,204 @@ fn spec_diff(old_path: &str, new_path: &str, opts: &[String]) -> i32 {
     }
 }
 
+/// Prints `(error ... :file PATH)` for an error in one of two files.
+fn file_error(error: &str, path: &str, kind: ErrorKind) -> i32 {
+    println!("{} :file {})", error.strip_suffix(')').unwrap_or(error), quote_str(path));
+    kind.exit_code()
+}
+
+/// Every defect of a spec file that no solver is needed to find.
+fn spec_defects(src: &Source, m: &Module, typed: Result<&TypeInfo, &Vec<Diag>>) -> Vec<Diag> {
+    let mut out = Vec::new();
+    if !matches!(wisp::parse(&wisp::print_all(&src.forms)), Ok(back) if back == src.forms) {
+        out.push(Diag { kind: ErrorKind::Spec, at: None, msg: "the spec does not round-trip through Wisp".into() });
+    }
+    out.extend(typed.err().into_iter().flatten().cloned());
+    out.extend(effects::check(m).1);
+    out.extend(spec::structure(m));
+    out
+}
+
+/// What `conform` takes from its options, read before any work is done.
+struct ConformOpts {
+    prover: Prover,
+    protocol: Protocol,
+    wait: std::time::Duration,
+    threads: usize,
+}
+
+impl ConformOpts {
+    fn parse(opts: &[String]) -> Result<ConformOpts, i32> {
+        let mut prover = Prover::from_opts(opts)?;
+        if opt_value(opts, "--cache-dir").is_none() {
+            // An agent can write to the user's cache (D39).
+            prover.cache = None;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let load_max = match opt_value(opts, "--load-max").map(str::parse::<f64>) {
+            None => cores as f64 / 4.0,
+            Some(Ok(l)) if l.is_finite() => l,
+            Some(_) => return Err(usage_error("--load-max must be a number")),
+        };
+        let wait_s = match opt_value(opts, "--wait-s").map(str::parse::<u32>) {
+            None => 30,
+            Some(Ok(s)) => s,
+            Some(Err(_)) => return Err(usage_error("--wait-s must be a whole number of seconds")),
+        };
+        let protocol = Protocol { load_max, attempts: positive(opts, "--attempts", 3)? };
+        Ok(ConformOpts { prover, protocol, wait: std::time::Duration::from_secs(wait_s.into()), threads: threads(opts)? })
+    }
+}
+
+/// Timed runs of the harness in each measurement, after one warm-up (D38).
+const CONFORM_RUNS: usize = 10;
+
+/// Judges IMPL in the order of D37; a stage that fails ends it.
+fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
+    let o = match ConformOpts::parse(opts) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
+    if !spec::is_spec_path(spec_path) {
+        return usage_error("SPEC must end in .spec.wrt or .spec.wisp");
+    }
+    let mut sources = Vec::new();
+    for path in [spec_path, impl_path] {
+        match parse_file(path) {
+            Ok(src) => sources.push(src),
+            Err((e, kind)) => return file_error(&e, path, kind),
+        }
+    }
+    let (spec_src, impl_src) = (&sources[0], &sources[1]);
+    let spec_forms = conform::Source { forms: &spec_src.forms, spans: &spec_src.spans };
+    let impl_forms = conform::Source { forms: &impl_src.forms, spans: &impl_src.spans };
+    let report = |status: &str, issues: &[Issue], rest: &str| {
+        let mut s = format!("(conform :status {}\n  (files {} {})", status, quote_str(spec_path), quote_str(impl_path));
+        if !issues.is_empty() {
+            s += "\n  :issues (";
+            for i in issues {
+                s += &format!("\n    {}", i.to_sexp());
+            }
+            s += ")";
+        }
+        println!("{}{})", s, rest);
+    };
+    let failed = |issues: &[Issue], rest: &str| {
+        report("failed", issues, rest);
+        ErrorKind::Contract.exit_code()
+    };
+
+    let spec_module = match ast::lower_spec(&spec_src.forms, &spec_src.spans) {
+        Ok(m) => m,
+        Err(d) => {
+            // Whatever its kind, a defect of the spec is the human's (D37).
+            file_error(&d.to_sexp(), spec_path, d.kind);
+            return ErrorKind::Spec.exit_code();
+        }
+    };
+    let joined = conform::join(&spec_forms, &impl_forms);
+    if let Err(d) = &joined {
+        if d.kind.exit_code() == ErrorKind::Load.exit_code() {
+            return file_error(&d.to_sexp(), impl_path, d.kind);
+        }
+    }
+    let typed = types::check(&spec_module);
+    let mut defects = spec_defects(spec_src, &spec_module, typed.as_ref());
+    if let (true, Ok(info)) = (defects.is_empty(), &typed) {
+        // Without z3 the spec is not at fault, so that is judged below.
+        if let Some(((vcs, _), vacuity)) = o.prover.prove(&spec_module, info).zip(o.prover.vacuity(&spec_module, info)) {
+            defects.extend(spec::proofs(&spec_module, Some((&vcs, &vacuity))));
+        }
+    }
+    if !defects.is_empty() {
+        for d in &defects {
+            file_error(&d.to_sexp(), spec_path, d.kind);
+        }
+        return ErrorKind::Spec.exit_code();
+    }
+    let Some(z3) = &o.prover.z3 else {
+        return failed(&[Issue::general("solver", format!(" :msg {}", quote_str(NO_Z3)))], "");
+    };
+
+    let joined = match joined {
+        Ok(m) => m,
+        Err(d) => return failed(&[Issue::of_diag(&d)], ""),
+    };
+    let issues = conform::interface(&spec_module, &joined);
+    if !issues.is_empty() {
+        return failed(&issues, "");
+    }
+    let judged = match Judged::new(&spec_module, &spec_forms, &impl_forms) {
+        Ok(j) => j,
+        Err(issues) => return failed(&issues, ""),
+    };
+    let (open, mut results) = judged.obligations();
+    let (same_text, vcs) = (results.len(), open.len());
+    let t = Instant::now();
+    results.extend(verify::discharge(open, z3, o.prover.cache.as_ref(), o.prover.jobs));
+    let proofs = format!("\n  (proofs :vcs {} :same-text {} :ms {})", vcs, same_text, ms(t.elapsed().as_nanos()));
+    let (levels, issues) = judged.proofs(&results);
+    if !issues.is_empty() {
+        return failed(&issues, &proofs);
+    }
+
+    let pool = match pool(o.threads) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
+    let run_failed = |e: &warrant::diag::RtError| failed(&[Issue::general("run", format!(" :error {}", e.to_sexp()))], &proofs);
+    // Once with the contracts of the spec checked, against a wrong proof.
+    let (module, checks) = judged.checked();
+    let checked = Program::new(&module, &checks);
+    if let Err(e) = pool.call_main(&mut Interp::new(&checked, false)) {
+        return run_failed(&e);
+    }
+    let prog = Program::new(&judged.module, &Checks::new(&judged.module, Mode::Auto, Some(&levels)));
+    let time = || {
+        let mut wall = Vec::with_capacity(CONFORM_RUNS);
+        for round in 0..=CONFORM_RUNS {
+            let mut it = Interp::new(&prog, false);
+            let t = Instant::now();
+            pool.call_main(&mut it)?;
+            if round > 0 {
+                wall.push(t.elapsed().as_nanos());
+            }
+        }
+        Ok(wall)
+    };
+    #[expect(clippy::disallowed_methods, reason = "D38 waits for the load average to fall, and nothing signals that")]
+    let wait = || std::thread::sleep(o.wait);
+    let attempts = match conform::measure(&o.protocol, profile::load_average, wait, time) {
+        Ok(a) => a,
+        Err(e) => return run_failed(&e),
+    };
+    let limit = judged.module.get("main").and_then(|d| d.spec.budget.as_ref()).and_then(|b| b.wall_ms);
+    let (budget, measured) = conform::judge_budget(&o.protocol, limit.expect("a valid spec has a budget"), &attempts);
+    let rest = format!("{}\n  (threads {}) (runs {})\n  {}", proofs, pool.threads(), CONFORM_RUNS, measured);
+    let (status, code) = match budget {
+        conform::Budget::Ok => ("ok", 0),
+        conform::Budget::Exceeded => ("over-budget", EXIT_OVER_BUDGET),
+        conform::Budget::Inconclusive => ("inconclusive", EXIT_INCONCLUSIVE),
+    };
+    report(status, &[], &rest);
+    code
+}
+
 fn real_main(args: Vec<String>) -> i32 {
     if args.len() < 3 {
         eprintln!("{}", USAGE);
         return ErrorKind::Usage.exit_code();
     }
-    if args[1] == "spec-diff" {
-        let Some(new_path) = args.get(3) else {
+    if matches!(args[1].as_str(), "spec-diff" | "conform") {
+        let Some(second) = args.get(3) else {
             eprintln!("{}", USAGE);
             return ErrorKind::Usage.exit_code();
         };
-        if let Err(c) = check_opts("spec-diff", &args[4..]) {
+        if let Err(c) = check_opts(&args[1], &args[4..]) {
             return c;
         }
-        return spec_diff(&args[2], new_path, &args[4..]);
+        let command = if args[1] == "conform" { conform } else { spec_diff };
+        return command(&args[2], second, &args[4..]);
     }
     let (cmd, path, opts) = (args[1].as_str(), args[2].as_str(), &args[3..]);
     if !matches!(cmd, "run" | "check" | "bench" | "fmt") {

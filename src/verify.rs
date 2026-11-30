@@ -13,6 +13,7 @@
 use crate::ast::{Expr, ExprId, ExprKind, FnIdx, Module};
 use crate::cache::Cache;
 use crate::contracts::{ClauseLevels, Level};
+use crate::sexp::Pos;
 use crate::solver::{Outcome, Solver};
 use crate::vc::{counterexample_sexp, recursive_sites, Goal, Obligation, Site, VcKind};
 use std::time::Instant;
@@ -34,14 +35,18 @@ pub struct VcResult {
 
 impl VcResult {
     pub fn to_sexp(&self) -> String {
-        let tail = match &self.status {
+        let cached = if self.cached { " :cached true" } else { "" };
+        format!("{} {}{} :ms {})", self.ob.head_sexp(), self.status_sexp(), cached, crate::profile::ms(self.ns))
+    }
+
+    /// `:status failed :counterexample (x 0)`
+    pub fn status_sexp(&self) -> String {
+        match &self.status {
             Status::Proved => ":status proved".to_string(),
             Status::Failed { model } => format!(":status failed :counterexample {}", counterexample_sexp(model)),
             Status::Unknown { reason } => format!(":status unknown :reason {}", crate::sexp::quote_str(reason)),
             Status::Unsupported { reason } => format!(":status unsupported :reason {}", crate::sexp::quote_str(reason)),
-        };
-        let cached = if self.cached { " :cached true" } else { "" };
-        format!("{} {}{} :ms {})", self.ob.head_sexp(), tail, cached, crate::profile::ms(self.ns))
+        }
     }
 }
 
@@ -141,23 +146,25 @@ pub fn any_failed(results: &[VcResult]) -> bool {
     results.iter().any(|r| matches!(r.status, Status::Failed { .. }))
 }
 
-/// Direct call sites of each function, and whether some call of it is not
-/// covered by its call site's VCs: it is used as a value, or called inside
-/// a lambda. A lambda's VCs hold only where the prover applied it, and the
+/// Direct call sites of each function, and where it is called in a way its
+/// call sites' VCs do not cover: it is used as a value, or called inside a
+/// lambda. A lambda's VCs hold only where the prover applied it, and the
 /// lambda can be passed on and called with other arguments.
-fn call_sites(m: &Module) -> (Vec<Vec<ExprId>>, Vec<bool>) {
+pub fn call_sites(m: &Module) -> (Vec<Vec<ExprId>>, Vec<Vec<Pos>>) {
     let mut calls = vec![Vec::new(); m.fns.len()];
-    let mut uncovered = vec![false; m.fns.len()];
+    let mut uncovered = vec![Vec::new(); m.fns.len()];
     let mut stack: Vec<(&Expr, bool)> = m.fns.iter().flat_map(|d| d.exprs()).map(|e| (e, false)).collect();
     while let Some((e, in_lambda)) = stack.pop() {
         match &e.kind {
             ExprKind::Call(head, args) if matches!(head.kind, ExprKind::Global(_)) => {
                 let ExprKind::Global(f) = head.kind else { unreachable!() };
                 calls[f].push(e.id);
-                uncovered[f] |= in_lambda;
+                if in_lambda {
+                    uncovered[f].push(e.at);
+                }
                 stack.extend(args.iter().map(|a| (a, in_lambda)));
             }
-            ExprKind::Global(f) => uncovered[*f] = true,
+            ExprKind::Global(f) => uncovered[*f].push(e.at),
             ExprKind::Lambda(..) => stack.extend(e.children().into_iter().map(|c| (c, true))),
             _ => stack.extend(e.children().into_iter().map(|c| (c, in_lambda))),
         }
@@ -223,7 +230,7 @@ pub fn levels(m: &Module, results: &[VcResult]) -> ClauseLevels {
                     let kind = VcKind::Requires { callee: d.name.clone(), index: c };
                     let every_site = !calls[f].is_empty()
                         && calls[f].iter().all(|site| proved(&mut results.iter().filter(|r| r.ob.expr == *site && r.ob.kind == kind)));
-                    level(d.name != "main" && !uncovered[f] && own_ok && every_site)
+                    level(d.name != "main" && uncovered[f].is_empty() && own_ok && every_site)
                 })
                 .collect()
         })

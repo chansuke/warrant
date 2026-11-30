@@ -194,8 +194,15 @@ impl Walker<'_> {
                 fx
             }
             ExprKind::Let(binds, body) => {
-                let binds = binds.iter().map(|(n, v)| (n.clone(), self.latent(v))).collect();
-                self.with_locals(binds, |w| w.latent(body.last().expect("lower rejects empty bodies")))
+                let depth = self.env.len();
+                for (n, v) in binds {
+                    // A later binding may use an earlier one.
+                    let lat = self.latent(v);
+                    self.env.push((n.clone(), lat));
+                }
+                let fx = self.latent(body.last().expect("lower rejects empty bodies"));
+                self.env.truncate(depth);
+                fx
             }
             ExprKind::Do(es) => self.latent(es.last().expect("lower rejects empty bodies")),
             ExprKind::Call(f, _) => match &f.kind {
@@ -248,7 +255,10 @@ impl Walker<'_> {
                     union(&mut fx, self.eval(a));
                 }
                 let called = match &f.kind {
-                    ExprKind::Builtin(Builtin::Map | Builtin::Filter | Builtin::Fold | Builtin::All) => self.latent(&args[0]),
+                    ExprKind::Builtin(Builtin::Map | Builtin::Filter | Builtin::Fold | Builtin::All) => {
+                        // The type check reports a call without arguments.
+                        args.first().map(|a| self.latent(a)).unwrap_or_default()
+                    }
                     _ => self.latent(f),
                 };
                 if let ExprKind::Global(i) = &f.kind {
@@ -285,6 +295,12 @@ mod tests {
     fn inferred(src: &str, name: &str) -> String {
         let (m, info, _) = run(src);
         crate::ast::effects_sexp(&info.set(m.index[name]))
+    }
+
+    #[test]
+    fn a_later_binding_of_a_let_keeps_the_effects_of_an_earlier_one() {
+        let src = "(defn f [] -> i64 ((let [g (fn [y : i64] (do (print y) y)) h g] h) 1))";
+        assert_eq!(inferred(src, "f"), "[io]");
     }
 
     #[test]
