@@ -734,8 +734,9 @@ fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
         Err(c) => return c,
     };
     let run_failed = |e: &warrant::diag::RtError| failed(&[Issue::general("run", format!(" :error {}", e.to_sexp()))], &proofs);
-    // Once with every clause checked, against a wrong SMT encoding (D34).
-    let checked = Program::new(&judged.module, &Checks::new(&judged.module, Mode::Runtime, None));
+    // Once with the contracts of the spec checked, against a wrong proof.
+    let (module, checks) = judged.checked();
+    let checked = Program::new(&module, &checks);
     if let Err(e) = pool.call_main(&mut Interp::new(&checked, false)) {
         return run_failed(&e);
     }

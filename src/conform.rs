@@ -14,11 +14,18 @@
 //! requires of the spec, so an obligation the harness never calls is judged
 //! like the others. Only what the harness, the obligations and the probes
 //! reach is judged, and all of it must be proved.
+//!
+//! One run checks the contracts of the spec again, against a wrong proof
+//! (D34, D44). There the fixed code calls the probes, so each call across
+//! the boundary is checked by the text a human approved. The clauses of the
+//! implementation are not checked: the agent chooses how many there are and
+//! what they cost, and its inner calls need not meet the requires of the
+//! spec.
 
 use std::collections::HashMap;
 
 use crate::ast::{self, Clause, ExprKind, FnDecl, FnIdx, Module};
-use crate::contracts::{ClauseLevels, Level};
+use crate::contracts::{Checks, ClauseLevels, Level};
 use crate::diag::{Diag, ErrorKind};
 use crate::sexp::{quote_str, Pos, Sexp, SpanTree};
 use crate::types::TypeInfo;
@@ -296,6 +303,28 @@ impl Judged {
         (levels, out)
     }
 
+    /// What the checked run runs, and the clauses it checks (D44).
+    pub fn checked(&self) -> (Module, Checks) {
+        let mut m = self.module.clone();
+        let mut probe_of = HashMap::new();
+        for (name, d) in &self.probes {
+            probe_of.insert(m.index[&d.name], m.index[name]);
+            // Errors and traces name the obligation.
+            m.fns[m.index[name]].name.clone_from(&d.name);
+        }
+        // A probe has the positions of the spec too, like the fixed code.
+        let of_spec = |d: &FnDecl| d.at.line >= SPEC_LINES;
+        for (f, d) in m.fns.iter_mut().enumerate() {
+            // The body of a probe is the call of the implementation.
+            if of_spec(d) && !probe_of.values().any(|p| *p == f) {
+                d.body.iter_mut().for_each(|e| e.for_each_global(&mut |g| *g = *probe_of.get(g).unwrap_or(g)));
+            }
+        }
+        let pick = |n: fn(&FnDecl) -> usize| m.fns.iter().map(|d| vec![of_spec(d); n(d)]).collect();
+        let checks = Checks { requires: pick(|d| d.spec.requires.len()), ensures: pick(|d| d.spec.ensures.len()) };
+        (m, checks)
+    }
+
     fn unproved(&self, r: &VcResult) -> Issue {
         let vc = format!(" :vc ({}) {}", r.ob.kind.to_sexp(), r.status_sexp());
         let Some(s) = self.probes.get(&r.ob.fn_name) else {
@@ -450,6 +479,58 @@ mod tests {
         assert_eq!(judged(&[Some(7.0); 6], &[99, 99, 99], 10.0), (Budget::Inconclusive, 3, 2));
         assert_eq!(judged(&[None; 6], &[5, 5, 5], 10.0), (Budget::Inconclusive, 3, 2));
         assert_eq!(judged(&[Some(f64::NAN); 6], &[5, 5, 5], 10.0), (Budget::Inconclusive, 3, 2));
+    }
+
+    /// The checked run of an implementation, as if every proof had passed.
+    fn checked_run(spec: &str, imp: &str) -> Result<String, String> {
+        let parse = |src: &str| crate::sexp::parse_all_spanned(src).expect("the test source parses");
+        let ((sf, ss), (f, s)) = (parse(spec), parse(imp));
+        let module = ast::lower_spec(&sf, &ss).expect("a valid spec");
+        let judged = Judged::new(&module, &Source { forms: &sf, spans: &ss }, &Source { forms: &f, spans: &s }).expect("well typed");
+        let (m, checks) = judged.checked();
+        let prog = crate::ir::Program::new(&m, &checks);
+        let mut it = crate::rt::Interp::new(&prog, false);
+        it.call_main().map(|v| prog.show(&v)).map_err(|e| e.to_sexp())
+    }
+
+    const SPEC: &str = "(defn g [x : i64] -> i64 (:effects []) (:requires (< x 9)) (:ensures (< result 9)) x)
+        (defn f [x : i64] -> i64 (:effects []) (:requires (> x 0)) (:ensures (> result x)))
+        (defn main [] -> i64 (:effects []) (:budget (wall-ms 1)) BODY)";
+
+    #[test]
+    fn the_checked_run_checks_the_text_of_the_spec() {
+        let run = |body: &str, imp: &str| checked_run(&SPEC.replace("BODY", body), imp);
+        // The implementation has no clauses of its own here, so only those
+        // of the spec can fail.
+        let right = "(defn f [x : i64] -> i64 (:effects []) (+ x 1))";
+        let wrong = "(defn f [x : i64] -> i64 (:effects []) x)";
+        assert_eq!(run("(f 1)", right), Ok("2".into()));
+        let failed = |r: Result<String, String>, want: &str| {
+            let e = r.expect_err(want);
+            assert!(e.contains(want) && !e.contains("probe of"), "{}", e);
+        };
+        for body in [
+            "(f 1)",
+            "(let [h f] (h 1))",
+            "(get (map (fn [x] (do (f x))) [1]) 0)",
+            "(if (and true (or false (= (f 1) 1))) 1 2)",
+            "(len [(f 1)])",
+        ] {
+            failed(run(body, wrong), "ensures failed in f: (> result x)");
+        }
+        failed(run("(f 0)", right), "requires failed in f: (> x 0)");
+        // Fixed code is checked whoever calls it.
+        failed(run("(g 9)", right), "requires failed in g: (< x 9)");
+        failed(run("(f 9)", "(defn f [x : i64] -> i64 (:effects []) (+ 1 (g x)))"), "requires failed in g: (< x 9)");
+    }
+
+    #[test]
+    fn the_checked_run_leaves_out_the_clauses_of_the_implementation() {
+        let run = |imp: &str| checked_run(&SPEC.replace("BODY", "(f 2)"), imp);
+        // Its inner calls need not meet the requires of the spec.
+        assert_eq!(run("(defn f [x : i64] -> i64 (:effects []) (:ensures (> result x)) (if (< x 0) 5 (f (- x 1))))"), Ok("5".into()));
+        let helper = "(defn h [x : i64] -> i64 (:requires false) x) (defn f [x : i64] -> i64 (:effects []) (:ensures false) (+ 1 (h x)))";
+        assert_eq!(run(helper), Ok("3".into()));
     }
 
     #[test]

@@ -1012,7 +1012,7 @@ fn conform_accepts_msort_and_its_wisp_view() {
         .replace("(:ensures (sorted? result) (perm? result xs)", "(:decreases (len xs)) (:ensures (sorted? result) (perm? result xs)");
     // A budget any machine meets: this tests the judgement, not the speed.
     let spec = std::fs::read_to_string("examples/msort.spec.wrt").unwrap().replace("(wall-ms 400)", "(wall-ms 60000)");
-    // The run that checks every clause is quadratic in n, through merge.
+    // Small, so the test is quick on few cores.
     let spec = spec.replace("(gen 100000 42)", "(gen 2000 42)");
     let o = conform("conform-msort", &spec, &imp, ANY_LOAD);
     if std::path::Path::new("/proc/loadavg").exists() {
@@ -1167,6 +1167,19 @@ fn conform_runs_the_harness_and_keeps_what_a_measure_names() {
     let o = conform("run-deep", spec, deep, ANY_LOAD);
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stdout.contains("(issue :kind run :error (error :kind stack"), "{}", o.stdout);
+    // Only evaluating the clause overflows. The run checks the clauses of
+    // the spec, at the call from fixed code, and none of the implementation.
+    let loops = deep.replace("(defn f ", "(defn LOOP ").replace("(f (- x 1))", "(LOOP (- x 1))");
+    let f = |clause: &str| format!("(defn f [x : i64] -> i64 (:effects []) (:requires (>= x 0)) (:ensures (= result 0){})", clause);
+    let main = "(defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (f 300000))";
+    let spec_loop = loops.replace("LOOP", "spec-loop");
+    let clause = " (= (spec-loop x) 0)";
+    let o = conform("run-spec-clause", &format!("{}{}){}", spec_loop, f(clause), main), &format!("{} 0)", f(clause)), ANY_LOAD);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(issue :kind run :error (error :kind stack"), "{}", o.stdout);
+    let imp = format!("{}{} 0)", loops.replace("LOOP", "impl-loop"), f(" (= (impl-loop x) 0)"));
+    let o = conform("run-impl-clause", &format!("{}){}", f(""), main), &imp, &["--load-max", "-1", "--attempts", "1"]);
+    assert_eq!(o.code, 4, "{}", o.stdout);
     let named = format!("{} (defn h [x : i64] -> i64 x)", deep.replace("(:decreases x)", "(:decreases (h x))"));
     let o = conform("measure-names", spec, &named, ANY_LOAD);
     assert_eq!(o.code, 1, "{}", o.stdout);
