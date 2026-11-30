@@ -139,6 +139,7 @@ impl World {
             .env("CI", "1")
             .env("PATH", path)
             .envs([
+                ("GITHUB_WORKSPACE", "set in CI"),
                 ("CODEX_EXEC_SERVER_URL", "none"),
                 ("BASH_ENV", "/dev/null"),
                 ("GH_TOKEN", "t"),

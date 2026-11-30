@@ -447,7 +447,7 @@ while ((runs < max_runs)); do
   judgment=$dir/conform.sexp
   for ((attempt = 1; ; attempt++)); do
     limited "$judge_timeout_s" /dev/null "$judgment" "$dir/conform.err" \
-      env -C "$dir" "$out/judge/warrant" conform "$out/judge/$name.spec.wrt" "$impl"
+      env -i -C "$dir" PATH="$PATH" "$out/judge/warrant" conform "$out/judge/$name.spec.wrt" "$impl"
     if is_output "$judgment" "$dir/conform.wrt"; then
       emit "(judge :run $runs :ms $took :exit $code :result ($(cat "$judgment")))"
     else
