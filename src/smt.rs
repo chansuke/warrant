@@ -72,6 +72,29 @@ pub fn str_lit(s: &str) -> String {
     out
 }
 
+/// The string that an SMT literal stands for, as Z3 prints it in a model:
+/// `""` is a quote and `\u{..}` a character. Text that is no such escape,
+/// or stands for no Rust character, is kept as it is.
+pub fn str_value(lit: &str) -> Option<String> {
+    let text = lit.strip_prefix('"')?.strip_suffix('"')?.replace("\"\"", "\"");
+    let mut parts = text.split("\\u{");
+    let mut out = parts.next()?.to_string();
+    for part in parts {
+        let escape = part.split_once('}').and_then(|(hex, rest)| Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, rest)));
+        match escape {
+            Some((c, rest)) => {
+                out.push(c);
+                out.push_str(rest);
+            }
+            None => {
+                out.push_str("\\u{");
+                out.push_str(part);
+            }
+        }
+    }
+    Some(out)
+}
+
 pub const PRELUDE: &str = r#"(declare-datatype VI ((mk-VI (arr-VI (Array Int Int)) (len-VI Int))))
 (declare-datatype VB ((mk-VB (arr-VB (Array Int Bool)) (len-VB Int))))
 (declare-datatype VS ((mk-VS (arr-VS (Array Int String)) (len-VS Int))))
@@ -125,6 +148,18 @@ mod tests {
             let script = format!("(assert (not (= (str.len {}) {})))", str_lit(lit), len);
             assert_eq!(z.check(&script, &[]).unwrap(), Outcome::Proved, "{:?}", lit);
         }
+    }
+
+    #[test]
+    fn string_values_undo_string_literals() {
+        for s in ["", "a\"b\"\"", "\\", "\\u{41}", "\n\té😀", "}{", "\\u{", "("] {
+            assert_eq!(str_value(&str_lit(s)).as_deref(), Some(s));
+        }
+        // Z3 prints a backslash as it is, and may hold a surrogate.
+        for (lit, s) in [("\"\\\"", "\\"), ("\"\\u{d800}\"", "\\u{d800}"), ("\"\\u{zz}\"", "\\u{zz}")] {
+            assert_eq!(str_value(lit).as_deref(), Some(s));
+        }
+        assert_eq!(str_value("12"), None);
     }
 
     #[test]
