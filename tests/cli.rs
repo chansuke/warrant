@@ -1031,7 +1031,8 @@ fn conform_accepts_msort_and_its_wisp_view() {
     let view = warrant(&["fmt", &source("conform-view.impl.wrt", &imp), "--to", "wisp"]).stdout;
     let (s, i) = (source("conform-view.spec.wrt", &spec), source("conform-view.impl.wisp", &view));
     // No load average is this low, so nothing counts: exit 4.
-    let o = warrant(&["conform", &s, &i, "--load-max", "-1", "--attempts", "2", "--wait-s", "0"]);
+    let o = warrant(&["conform", &s, &i, "--load-max", "-1.004", "--attempts", "2", "--wait-s", "0"]);
+    assert!(o.stdout.contains(" :load-max -1.004 "), "{}", o.stdout);
     assert_eq!(o.code, 4, "{}", o.stdout);
     assert!(o.stdout.starts_with("(conform :status inconclusive"), "{}", o.stdout);
     assert_eq!(o.stdout.matches("(attempt :valid false").count(), 2, "{}", o.stdout);
@@ -1045,6 +1046,8 @@ fn conform_accepts_a_contract_that_refines_the_spec() {
     let uncalled = PICK_SPEC.replace("(f 1))", "1)");
     let ordered = "(defn f [] -> (Vec i64) (:effects []) (:ensures (> (len result) 0) (= (get result 0) 7)))
                    (defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (len (f)))";
+    let named_f = "(defn f [f : i64] -> i64 (:effects []) (:ensures (= result f)))
+                   (defn main [] -> i64 (:effects []) (:budget (wall-ms 60000)) (f 7))";
     let cases = [
         ("same", PICK_SPEC, PICK_IMPL.to_string()),
         ("weaker-requires", PICK_SPEC, PICK_IMPL.replace("(> x 0) (< x 50)", "(> x -9) (< x 90)")),
@@ -1055,6 +1058,8 @@ fn conform_accepts_a_contract_that_refines_the_spec() {
         // What nothing reaches is not judged.
         ("unused", PICK_SPEC, format!("{}(defn unused [x : i64] -> i64 (unused (+ x 1)))", PICK_IMPL)),
         // A later clause of the spec may assume an earlier one.
+        // The probe calls f, not its parameter.
+        ("parameter-named-f", named_f, "(defn f [f : i64] -> i64 (:effects []) (:ensures (= result f)) f)".into()),
         ("ordered", ordered, "(defn f [] -> (Vec i64) (:effects []) (:ensures (and (> (len result) 0) (= (get result 0) 7))) [7])".into()),
     ];
     for (name, spec, imp) in cases {
@@ -1138,6 +1143,22 @@ fn conform_rejects_what_does_not_meet_the_spec() {
             format!("{}{}", pos, imp("(+ x 1))", "(let [g pos] (do (g 0) x)))")),
             "(issue :kind level :fn pos :clause (requires 0)",
         ),
+        (
+            "callback",
+            PICK_SPEC,
+            format!(
+                "(defn app [g : (Fn [i64] i64)] -> i64 (:effects []) (g 1)){}",
+                imp("(+ x 1))", "(do (app (fn [y : i64] (mod 1 (- (mod y 9) 7)))) (+ x 1)))")
+            ),
+            ":vc (div-zero) :status failed",
+        ),
+        (
+            "hidden-effects-in-let",
+            PICK_SPEC,
+            imp("(+ x 1))", "(do ((let [g (fn [y : i64] (do (print y) y)) h g] h) x) (+ x 1)))"),
+            "(issue :kind effect :file impl",
+        ),
+        ("no-arguments", PICK_SPEC, format!("{}(defn g [] -> i64 (map))", PICK_IMPL), "(issue :kind arity :file impl :at (line 2 col 19)"),
         ("unbound", PICK_SPEC, imp("(+ x 1))", "(+ x nope))"), "(issue :kind unbound :file impl"),
         ("ill-typed-unused", PICK_SPEC, format!("{}(defn g [] -> i64 true)", PICK_IMPL), "(issue :kind type :file impl :at (line 2"),
         ("ill-typed", PICK_SPEC, imp("(+ x 1))", "true)"), "(issue :kind type :file impl"),
@@ -1209,11 +1230,20 @@ fn conform_exits_2_for_files_it_cannot_judge_and_names_the_file() {
         return;
     }
     let no_input = PICK_SPEC.replace("(< x 50)", "(< x 0)");
+    let by_value = PICK_SPEC.replace("(f 1))", "(let [g f] (g 0)))");
     let no_harness = PICK_SPEC.lines().take(2).collect::<Vec<_>>().join("\n");
     let cases: &[(&str, &str, &str, &str, &str)] = &[
         ("impl-parse", PICK_SPEC, "(defn f", "(error :kind parse", ".impl.wrt\")"),
         ("impl-syntax", PICK_SPEC, "(defn f 1)", "(error :kind syntax", ".impl.wrt\")"),
         ("impl-no-body", PICK_SPEC, "(defn f [x : i64] -> i64 (:effects []))", "defn f has no body", ".impl.wrt\")"),
+        (
+            "impl-no-body-and-unbound",
+            PICK_SPEC,
+            "(defn g [] -> i64 nope) (defn f [x : i64] -> i64 (:effects []))",
+            "defn f has no body",
+            ".impl.wrt\")",
+        ),
+        ("spec-by-value", &by_value, PICK_IMPL, "f has requires, so a spec may not use it as a value", ".spec.wrt\")"),
         ("impl-builtin", PICK_SPEC, "(defn sorted? [xs : (Vec i64)] -> Bool true)", "sorted? is a builtin name", ".impl.wrt\")"),
         ("impl-twice", PICK_SPEC, "(defn g [] -> i64 1) (defn g [] -> i64 1)", "duplicate definition of g", ".impl.wrt\")"),
         ("spec-parse", "(defn f", PICK_IMPL, "(error :kind parse", ".spec.wrt\")"),

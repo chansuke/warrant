@@ -111,12 +111,34 @@ pub fn join(spec: &Source<'_>, imp: &Source<'_>) -> Result<Module, Diag> {
             spans.push(in_spec(sp));
         }
     }
-    // As a spec, because obligations the implementation lacks are here too.
-    let m = ast::lower_spec(&forms, &spans)?;
-    match m.fns[..imp.forms.len()].iter().find(|d| d.is_obligation()) {
-        Some(d) => Err(Diag::new(ErrorKind::Syntax, d.at, format!("defn {} has no body", d.name))),
-        None => Ok(m),
+    // Before an undefined name or a type, which are not errors of loading.
+    if let Some((form, sp)) = imp.forms.iter().zip(imp.spans).find(|(f, _)| no_body(f)) {
+        let name = defined_name(form).unwrap_or_default();
+        return Err(Diag::new(ErrorKind::Syntax, sp.at, format!("defn {} has no body", name)));
     }
+    // As a spec, because obligations the implementation lacks are here too.
+    ast::lower_spec(&forms, &spans)
+}
+
+/// Whether a complete `(defn NAME PARAMS -> RET CLAUSE...)` ends there.
+fn no_body(form: &Sexp) -> bool {
+    let Sexp::List(items) = form else { return false };
+    let clause = |x: &Sexp| matches!(x, Sexp::List(v) if matches!(v.first(), Some(Sexp::Kw(_))));
+    matches!(items.first(), Some(Sexp::Sym(s)) if s == "defn") && items.len() >= 5 && items[5..].iter().all(clause)
+}
+
+/// Lowers a judged module. The body of each probe calls the implementation
+/// even where a parameter has the name of the obligation.
+fn lower(forms: &[Sexp], spans: &[SpanTree], probes: &HashMap<String, FnDecl>) -> Result<Module, Diag> {
+    let mut m = ast::lower(forms, spans)?;
+    for (name, d) in probes {
+        let f = m.index[&d.name];
+        match m.fns[m.index[name]].body.last_mut().map(|e| &mut e.kind) {
+            Some(ExprKind::Call(head, _)) => head.kind = ExprKind::Global(f),
+            _ => unreachable!("the body of a probe is a call"),
+        }
+    }
+    Ok(m)
 }
 
 fn signature(d: &FnDecl) -> String {
@@ -225,7 +247,7 @@ impl Judged {
             forms.push(form);
             spans.push(sp);
         }
-        let all = ast::lower(&forms, &spans).map_err(one)?;
+        let all = lower(&forms, &spans, &probes).map_err(one)?;
         // Types and effects hold for the whole file, used or not.
         let mut errors = crate::effects::check(&all).1;
         if let Err(es) = crate::types::check(&all) {
@@ -246,7 +268,7 @@ impl Judged {
         let keep = |f: &usize| reached[*f];
         let forms: Vec<Sexp> = (0..forms.len()).filter(keep).map(|f| forms[f].clone()).collect();
         let spans: Vec<SpanTree> = (0..spans.len()).filter(keep).map(|f| spans[f].clone()).collect();
-        let module = ast::lower(&forms, &spans).map_err(one)?;
+        let module = lower(&forms, &spans, &probes).map_err(one)?;
         let info = crate::types::check(&module).map_err(|es| es.iter().map(Issue::of_diag).collect::<Vec<_>>())?;
         Ok(Judged { module, info, probes })
     }
@@ -440,7 +462,7 @@ pub fn judge_budget(p: &Protocol, limit_ms: f64, attempts: &[Attempt]) -> (Budge
         Budget::Inconclusive => "inconclusive",
     };
     let rows: String = attempts.iter().map(|a| format!("\n    {}", a.to_sexp(p))).collect();
-    (budget, format!("(budget :status {} :wall-ms {}{} :load-max {:.2} :attempts ({}))", status, limit_ms, found, p.load_max, rows))
+    (budget, format!("(budget :status {} :wall-ms {}{} :load-max {} :attempts ({}))", status, limit_ms, found, p.load_max, rows))
 }
 
 #[cfg(test)]
