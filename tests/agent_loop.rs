@@ -221,6 +221,30 @@ fn an_attempt_that_touches_another_file_is_thrown_away() {
     assert_eq!(w.read("fake/judged"), "good\ngood\nthe spec\nthe guide\n");
 }
 
+/// A Codex sandbox that is killed leaves the empty directories it had put
+/// in the place of files it protects.
+#[test]
+fn what_a_killed_codex_sandbox_leaves_is_not_the_work_of_the_author() {
+    let w = World::new("leftovers");
+    w.steps(
+        "author",
+        &[
+            "echo bad >x.impl.wrt; mkdir .git .codex; echo x >.git/config",
+            "echo bad >x.impl.wrt; ln -s ../tmp .aws",
+            "echo bad >x.impl.wrt; mkdir other",
+            "echo good >x.impl.wrt; mkdir .git .codex .aws .agents",
+        ],
+    );
+    w.steps("conform", &[OK]);
+    w.steps("review", &["echo 'VERDICT: ok'"]);
+    let o = w.run(&[]);
+    assert_eq!((o.code, w.read("fake/judged").as_str()), (0, "good\n"), "{}", o.stdout);
+    for want in ["unexpected file: .git\\nunexpected file: .git/config", "unexpected file: .aws", "unexpected file: other"] {
+        assert!(o.stdout.contains(&format!(":files \"{}\"", want)), "{}: {}", want, o.stdout);
+    }
+    assert!(w.read("out/runs/5/prompt.md").contains("You have no tools"), "the reviewer is told that it has no tools");
+}
+
 #[test]
 fn the_loop_rejects_at_the_limit_of_runs_or_of_time() {
     let w = World::new("runs");
@@ -558,5 +582,23 @@ fn the_examples_in_the_guide_are_proved() {
         let out = String::from_utf8(o.stdout).unwrap();
         assert!(o.status.success() && out.contains(":failed 0 :unknown 0 :unsupported 0"), "{}", out);
         assert!(!out.contains(":termination assumed"), "{}", out);
+    }
+}
+
+#[test]
+fn the_guide_is_right_about_which_calls_nest() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let run = |name: &str, body: &str, contracts: &str| {
+        let path = dir.join(format!("agent-guide-{}.wrt", name));
+        let main = "(defn main [] -> i64 (:effects []) (len (f 250000)))";
+        let f = "(defn f [n : i64] -> (Vec i64) (:effects []) (:ensures (>= (len result) 0))";
+        fs::write(&path, format!("{} (if (= n 0) [] {}))\n{}\n", f, body, main)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_warrant")).arg("run").arg(&path).args(["--contracts", contracts]).output().unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let cons = "(cons n (f (- n 1)))";
+    assert_eq!(run("cons", cons, "off").trim(), "(result 250000)");
+    for out in [run("checked", cons, "runtime"), run("concat", "(concat [n] (f (- n 1)))", "off"), run("tail", "(f (- n 1))", "off")] {
+        assert!(out.contains(":kind stack"), "{}", &out[..out.len().min(200)]);
     }
 }
