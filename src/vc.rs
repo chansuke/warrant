@@ -11,7 +11,7 @@
 //! unconstrained constant; assuming something about it constrains nothing
 //! else, so it is sound.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Type};
@@ -271,8 +271,65 @@ impl<'a> Exec<'a> {
             all_defs: false,
             recursion: Vec::new(),
             measure: Err(String::new()),
+            escaping: HashSet::new(),
         }
     }
+}
+
+/// The lambdas, and the builtins that can fail, whose value may reach a
+/// place where `apply` does not see which function it calls: passed to a
+/// function, returned, stored, or picked by an `if`. The others are called
+/// where they are written, or only through the `let` that names them.
+fn escaping(d: &FnDecl) -> HashSet<ExprId> {
+    let mut out = HashSet::new();
+    let mut scope = Vec::new();
+    for e in d.exprs().chain(d.spec.decreases.iter().map(|c| &c.expr)) {
+        find_escaping(e, false, &mut scope, &mut out);
+    }
+    out
+}
+
+/// `called`: the value of `e` is only called, right here. `scope` has the
+/// function each local names, if a `let` binds it to one.
+fn find_escaping<'e>(e: &'e Expr, called: bool, scope: &mut Vec<(&'e str, Option<ExprId>)>, out: &mut HashSet<ExprId>) {
+    let depth = scope.len();
+    match &e.kind {
+        ExprKind::Builtin(b) if !called && failure_kind(*b).is_some() => {
+            out.insert(e.id);
+        }
+        ExprKind::Lambda(params, body) => {
+            if !called {
+                out.insert(e.id);
+            }
+            scope.extend(params.iter().map(|p| (p.name.as_str(), None)));
+            body.iter().for_each(|x| find_escaping(x, false, scope, out));
+        }
+        ExprKind::Local(n) if !called => {
+            out.extend(scope.iter().rev().find(|(k, _)| k == n).and_then(|(_, f)| *f));
+        }
+        ExprKind::Let(binds, body) => {
+            for (n, v) in binds {
+                // A builtin that cannot fail gets no VC when it escapes.
+                let function = match v.kind {
+                    ExprKind::Lambda(..) => true,
+                    ExprKind::Builtin(b) => failure_kind(b).is_some(),
+                    _ => false,
+                };
+                find_escaping(v, function, scope, out);
+                scope.push((n, function.then_some(v.id)));
+            }
+            body.iter().for_each(|x| find_escaping(x, false, scope, out));
+        }
+        ExprKind::Call(f, args) => {
+            find_escaping(f, true, scope, out);
+            let applies = matches!(f.kind, ExprKind::Builtin(Builtin::Map | Builtin::Filter | Builtin::Fold | Builtin::All));
+            for (i, a) in args.iter().enumerate() {
+                find_escaping(a, applies && i == 0, scope, out);
+            }
+        }
+        _ => e.children().into_iter().for_each(|x| find_escaping(x, false, scope, out)),
+    }
+    scope.truncate(depth);
 }
 
 #[derive(Clone)]
@@ -353,6 +410,8 @@ struct Exec<'a> {
     /// evaluating it gave; or why it has none. The facts stay out of every
     /// other VC, because nothing checks them at run time.
     measure: Result<(String, Vec<String>), String>,
+    /// See `escaping`. Empty where no VC is emitted.
+    escaping: HashSet<ExprId>,
 }
 
 fn vs(t: &Ty) -> Option<&'static str> {
@@ -571,6 +630,7 @@ impl<'a> Exec<'a> {
     // ---------- functions ----------
 
     fn function(&mut self, d: &'a FnDecl) {
+        self.escaping = escaping(d);
         let mut env = self.params(d);
         self.assume_requires(d, &mut env);
         self.own_measure(d, &mut env);
@@ -731,6 +791,16 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Emits the VCs of a call with any arguments: the calls of an escaping
+    /// lambda are unknown, and so is whether there are any, so what one
+    /// would show is not known afterwards.
+    fn any_call(&mut self, f: V<'a>, fty: &Ty, at: Origin) {
+        let base = self.facts.len();
+        let args = fn_parts(fty).0.iter().map(|t| self.fresh_val(t, "arg")).collect();
+        self.apply(f, args, fty, at);
+        self.facts.truncate(base);
+    }
+
     // ---------- expressions ----------
 
     fn eval_seq(&mut self, es: &'a [Expr], env: &mut Env<'a>) -> V<'a> {
@@ -749,8 +819,21 @@ impl<'a> Exec<'a> {
             ExprKind::Str(s) => V::T(str_lit(s)),
             ExprKind::Local(n) => env.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone()).expect("lower resolved every local"),
             ExprKind::Global(i) => V::F(FnV::Global(*i)),
-            ExprKind::Builtin(b) => V::F(FnV::Builtin(*b)),
-            ExprKind::Lambda(ps, body) => V::F(FnV::Lambda(ps, body, Rc::new(env.clone()))),
+            ExprKind::Builtin(b) => {
+                if let (true, Some(kind)) = (self.escaping.contains(&e.id), failure_kind(*b)) {
+                    let why =
+                        format!("{} can fail, and the calls of a builtin used as a value are not followed; wrap it in a fn", b.name());
+                    self.obligation(kind, Origin::of(e), Goal::Unsupported(why));
+                }
+                V::F(FnV::Builtin(*b))
+            }
+            ExprKind::Lambda(ps, body) => {
+                let f = V::F(FnV::Lambda(ps, body, Rc::new(env.clone())));
+                if self.emit && self.escaping.contains(&e.id) {
+                    self.any_call(f.clone(), &t, Origin::of(e));
+                }
+                f
+            }
             ExprKind::VecLit(items) => {
                 let vals: Vec<V<'a>> = items.iter().map(|x| self.eval(x, env)).collect();
                 self.vector(vals, &t)
@@ -1151,6 +1234,49 @@ mod tests {
         assert!(v.iter().any(|(_, k, r)| k == "bounds" && r == "unsupported"), "{:?}", v);
         let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> (Vec i64) (map (fn [x] (get x 3)) xs))") else { return };
         assert!(v.iter().any(|(_, k, r)| k == "bounds" && r.starts_with("failed")), "{:?}", v);
+    }
+
+    #[test]
+    fn a_function_value_that_escapes_is_checked_for_any_call() {
+        let app = "(defn app [g : (Fn [i64] i64) x : i64] -> i64 (g x))";
+        let bad = "(fn [y : i64] (mod 1 y))";
+        let has_div = |src: &str, want: &str| {
+            let Some(v) = verdicts(&format!("{} {}", app, src)) else { return };
+            let div: Vec<_> = v.iter().filter(|x| x.1 == "div-zero").map(|x| x.2.as_str()).collect();
+            assert!(!div.is_empty() && div.iter().any(|r| r.starts_with(want)), "{}: {:?}", src, v);
+            assert!(want != "proved" || div.iter().all(|r| *r == "proved"), "{}: {:?}", src, v);
+        };
+        for body in [
+            "(app BAD x)",
+            "(let [g BAD] (app g x))",
+            "(let [g BAD] (do (g 1) (app g x)))",
+            "(let [g BAD] (do (app g x) (let [g (fn [y : i64] y)] (g x))))",
+            "((if (> x 0) BAD (fn [y : i64] y)) x)",
+            "((let [g BAD] g) x)",
+            "(app (let [g BAD] g) x)",
+            "(app (let [a 1] BAD) x)",
+            "(let [g BAD] (do ((fn [g : i64] g) 1) (app g x)))",
+            "(let [g BAD] (do (let [g 1] g) (app g x)))",
+            "(let [g BAD h g] (app h x))",
+            "(do [BAD] x)",
+            "(app (fn [z : i64] (app BAD z)) x)",
+        ] {
+            has_div(&format!("(defn f [x : i64] -> i64 {})", body.replace("BAD", bad)), "failed");
+        }
+        has_div(&format!("(defn f [] -> (Fn [i64] i64) {})", bad), "failed");
+        has_div(&format!("(defn f [x : i64] -> i64 (:ensures (= (app {} x) 0)) 0)", bad), "failed");
+        // A call in an escaping lambda that would never return shows nothing.
+        let never = "(defn never [y : i64] -> i64 (:ensures false) (never y))";
+        has_div(&format!("{} (defn f [x : i64] -> i64 (do (app (fn [y : i64] (never y)) x) (mod 1 x)))", never), "failed");
+        for (ps, body) in [("", "(app2 mod x 0)"), ("", "(let [g mod] (app2 g x 0))")] {
+            let app2 = format!("(defn app2 [g : (Fn [i64 i64] i64) a : i64 b : i64] -> i64 (g a b)) {}", ps);
+            has_div(&format!("{} (defn f [x : i64] -> i64 {})", app2, body), "unsupported");
+        }
+        // What is known of the captured values still holds, and a function
+        // that is only called is checked with the arguments of its calls.
+        has_div("(defn f [x : i64] -> i64 (if (> x 0) (app (fn [y : i64] (mod y x)) x) x))", "proved");
+        has_div(&format!("(defn f [] -> i64 (let [g {}] (do (map g [3]) (g 3))))", bad), "proved");
+        has_div("(defn f [] -> i64 (let [g mod] (g 5 3)))", "proved");
     }
 
     #[test]

@@ -470,9 +470,8 @@ fn auto_erases_proved_clauses_and_keeps_the_rest() {
     assert_eq!(o.code, 2, "{}", o.stdout);
 }
 
-/// The VC for `(pos y)` comes from `(g 5)`, the one call of `g` the prover
-/// sees; `app` calls `g` with -5. Every VC is proved, so only the erased
-/// check could stop the call.
+/// `(g 5)` meets the requires of `pos`, and `app` calls `g` with -5, which
+/// does not. `check` must say so, and `auto` must stop the call.
 const CLOSURE_CALL: &str = "(defn pos [x : i64] -> i64 (:effects []) (:requires (> x 0)) (:ensures (> result 0)) x)
 (defn app [f : (Fn [i64] i64) y : i64] -> i64 (:effects []) (f y))
 (defn main [] -> i64 (:effects [])
@@ -486,10 +485,16 @@ fn auto_keeps_the_precondition_of_a_function_called_from_a_closure() {
     }
     let path = source("closure_call.wrt", CLOSURE_CALL);
     let o = warrant(&["check", &path, "--no-cache"]);
-    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(vc :fn main :kind requires :callee pos :clause 0 :at (line 4 col 19) :status failed"), "{}", o.stdout);
     let o = warrant(&["run", &path, "--no-cache"]);
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stdout.contains("requires failed in pos: (> x 0)"), "{}", o.stdout);
+    // The check stays even where every VC is proved: a lambda is enough.
+    let guarded = CLOSURE_CALL.replace("(pos y))]", "(if (> y 0) (pos y) 0))]");
+    let o = warrant(&["check", &source("closure_guarded.wrt", &guarded), "--no-cache"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(o.stdout.contains("(pos :effects [] :inferred [] :requires 1 :ensures 1 :level runtime-checked"), "{}", o.stdout);
 }
 
 #[test]
