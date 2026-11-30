@@ -6,8 +6,9 @@
 //! These checks find defects of the spec itself, which a human fixes, so
 //! each one is a `spec` error (exit 2), not a failure of a program.
 
-use crate::ast::{Expr, ExprKind, FnDecl, Module};
+use crate::ast::{Expr, ExprKind, FnDecl, Module, Type};
 use crate::diag::{Diag, ErrorKind};
+use crate::sexp::Pos;
 use crate::verify::{Status, VcResult};
 
 /// Whether `path` names a spec file: `.spec.wrt`, or `.spec.wisp` for the
@@ -53,6 +54,15 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         if let (true, Some(c)) = (d.is_obligation(), &d.spec.decreases) {
             out.push(spec_error(c.expr.at, format!("{} may not have :decreases; the implementation chooses its measure", d.name)));
         }
+        if d.is_obligation() && has_fn(&d.ret) {
+            for at in d.spec.ensures.iter().flat_map(|c| results(&c.expr)) {
+                let msg = format!(
+                    "the result of {} holds functions the implementation writes, so a contract may not use it; contracts may use builtins and fixed code only",
+                    d.name
+                );
+                out.push(spec_error(at, msg));
+            }
+        }
         let clauses = d.spec.requires.iter().chain(&d.spec.ensures);
         for c in clauses {
             for e in globals(&c.expr) {
@@ -71,6 +81,38 @@ pub fn structure(m: &Module) -> Vec<Diag> {
             }
         }
     }
+    // No implementation could change these calls, and no VC proves the
+    // requires there.
+    for (d, mut at) in m.fns.iter().zip(crate::verify::call_sites(m).1) {
+        if !d.spec.requires.is_empty() {
+            at.sort_unstable_by_key(|p| (p.line, p.col));
+            out.extend(at.into_iter().map(|p| {
+                spec_error(p, format!("{} has requires, so a spec may not use it as a value or call it inside a lambda", d.name))
+            }));
+        }
+    }
+    out
+}
+
+fn has_fn(t: &Type) -> bool {
+    match t {
+        Type::Fn(..) => true,
+        Type::Vec(e) => has_fn(e),
+        Type::I64 | Type::Bool | Type::Str => false,
+    }
+}
+
+/// Where `e` uses the result, or a local that hides it.
+fn results(e: &Expr) -> Vec<Pos> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        if matches!(&x.kind, ExprKind::Local(n) if n == "result") {
+            out.push(x.at);
+        }
+        stack.extend(x.children());
+    }
+    out.sort_unstable_by_key(|p| (p.line, p.col));
     out
 }
 
@@ -164,6 +206,37 @@ mod tests {
     #[test]
     fn a_spec_with_an_obligation_and_a_harness_is_well_formed() {
         assert_eq!(structure_of(&format!("{} {}", OBLIGATION, HARNESS)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_contract_may_not_use_functions_the_implementation_returns() {
+        let of = |ret: &str, clause: &str| {
+            structure_of(&format!("(defn f [g : (Fn [i64] i64)] -> {} (:effects []) (:ensures {})) {}", ret, clause, HARNESS))
+        };
+        for (ret, clause) in [("(Fn [i64] i64)", "(= (result 1) 1)"), ("(Vec (Fn [i64] i64))", "(= ((get result 0) 1) 1)")] {
+            let errors = of(ret, clause);
+            assert!(errors.len() == 1 && errors[0].contains("the result of f holds functions"), "{:?}", errors);
+        }
+        assert_eq!(of("(Fn [i64] i64)", "(= (g 1) (g 1))"), Vec::<String>::new());
+        assert_eq!(of("i64", "(= result (g 1))"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_spec_calls_what_has_requires_only_where_a_vc_proves_them() {
+        let of = |body: &str| {
+            let f = "(defn f [x : i64] -> i64 (:effects []) (:requires (> x 0)))";
+            structure_of(&format!("{} (defn main [] -> i64 (:effects []) (:budget (wall-ms 10)) {})", f, body))
+        };
+        assert_eq!(of("(f 1)"), Vec::<String>::new());
+        for body in ["(let [g f] (g 0))", "(len (map f [0]))", "(len (map (fn [x] (f x)) [0]))"] {
+            let errors = of(body);
+            assert!(
+                errors.len() == 1 && errors[0].contains("f has requires, so a spec may not use it as a value"),
+                "{}: {:?}",
+                body,
+                errors
+            );
+        }
     }
 
     #[test]
