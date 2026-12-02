@@ -53,6 +53,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `tests/soundness.rs` | proved な関数が実行時に失敗しないことの差分テスト（z3 が必要） |
 | `tests/runtime_diff.rs` | IR のランタイムの差分テスト。1スレッドと4スレッドの値、エラー、プロファイラのカウンタを、M1 のインタプリタが一致を確かめた期待値 `tests/runtime_diff.golden` と比べる（M2-7） |
 | `tests/agent_loop.rs` | `scripts/agent-loop` を、偽のエージェント、判定、ビルドで動かすテストと、`docs/agent-guide.md` の例の証明 |
+| `tests/judge_impls.rs` | 必須のチェック `judge` の `scripts/judge-impls` を、偽の `warrant` で動かすテスト |
 | `formal/` | Lean（契約省略の健全性）と TLA+（証明キャッシュ、並列 discharge） |
 | `examples/` | `msort`（目標プログラム）、`sum_sq`（オーバーフロー）、`effect_leak`（エフェクト漏れ） |
 
@@ -84,6 +85,7 @@ scripts/flamegraph.sh examples/msort.wrt out.svg           # perf と inferno �
 scripts/profile-breakdown.sh examples/msort.wrt out.svg    # 同。コピー・解放・割り当て・解釈の割合を S式で出す
 scripts/bench-sizes.sh "1000 2000 4000 8000" 3            # gen の引数を変えて msort を測る（O(n²) の確認）
 scripts/agent-loop examples/msort.spec.wrt                 # エージェントに実装を書かせる。モデルを呼ぶ（M3_DESIGN §10）
+scripts/judge-impls                                        # examples/*.impl.wrt をそれぞれの仕様で conform する。CI の judge（M3_DESIGN §11）
 formal/tla/check.sh                                        # TLC で仕様を検査（jar は検証して取得）
 formal/lean/check.sh                                       # Lean の証明をビルドし、sorry がないことを確かめる
 ```
