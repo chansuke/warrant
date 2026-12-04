@@ -3,3 +3,4 @@
 # writes. A pattern with no owner leaves those files without one.
 * @chansuke
 /examples/*.impl.wrt
+# m3-4 test: a CODEOWNERS change.
