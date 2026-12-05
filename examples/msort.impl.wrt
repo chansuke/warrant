@@ -15,7 +15,7 @@
           left
           (let [first-left (get left 0) first-right (get right 0)]
             (if (<= first-left first-right)
-                (cons first-left (merge-sorted (rest left) right))
+                (merge-sorted (rest left) right)
                 (cons first-right (merge-sorted left (rest right))))))))
 
 (defn msort [xs : (Vec i64)] -> (Vec i64)
