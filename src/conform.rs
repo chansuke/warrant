@@ -561,3 +561,4 @@ mod tests {
         assert_eq!(measure(&p, || Some(1.0), || panic!("no retry"), || Err("boom")).err(), Some("boom"));
     }
 }
+// m3-4 test: a change to the judge.
