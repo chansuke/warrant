@@ -279,3 +279,9 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 | 実装だけで、すべて通る | 人手なしでマージされる |
 
 - 判定の予算: 同じ実装でも、ランナーによって `judge` が予算を超えることがある（DESIGN.md §9 の未決事項）。この表の確認で起きたら、そのまま記録する
+
+### 状態（2026-12-05、M3-4 は途中）
+
+- `scope` は一度も動いていない。`pull_request_target` のワークフローは、PR のベースではなく既定のブランチにあるファイルが使われる（2025-12-08 から、https://blog.github.com/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/ ）。公開リポジトリでは、2026-12-02 から、Actions のイベントポリシー（Settings → Actions → Policies）で許可しないと止められる（https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/ ）。`scope.yml` は `branches: [m3-4-test]` に限って main に置いた。ポリシーで許可した後に、`scope` が PR の必須のチェックとして数えられるかを確かめる。数えられなければ、この方式をやめる
+- 確かめたこと: `conform` が通らない実装の PR は、`judge` で止まった（#41）。`[skip ci]` の PR は、`ci.yml` のチェックが走らず止まった（#42、#46）。CODEOWNERS では、所有者自身の PR が止まらなかった（#37〜#39）
+- 確かめていないこと: 表の残り（`scope` で止まること、ベースが進んだ PR、人手なしのマージ）。`judge` は、ランナーで 7 回中 2 回、合格した実装でも予算を超えた（412 ms、497 ms）
