@@ -1,0 +1,30 @@
+name: scope
+
+# The required check that a pull request changes only implementations (D46).
+# pull_request_target runs this file and scripts/check-scope as the base
+# branch has them, so a pull request cannot change the check. It never checks
+# out the pull request's code, and its token can only read.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv' >"$RUNNER_TEMP/files.tsv"
+          scripts/check-scope --changed "$CHANGED" <"$RUNNER_TEMP/files.tsv"
