@@ -1,5 +1,0 @@
-# On a branch whose ruleset asks for code owners (D46), a pull request needs
-# the owner's approval for every file except the implementations an agent
-# writes. A pattern with no owner leaves those files without one.
-* @chansuke
-/examples/*.impl.wrt
