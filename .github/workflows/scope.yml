@@ -1,11 +1,14 @@
 name: scope
 
 # The required check that a pull request changes only implementations (D46).
-# pull_request_target runs this file and scripts/check-scope as the base
-# branch has them, so a pull request cannot change the check. It never checks
-# out the pull request's code, and its token can only read.
+# pull_request_target runs this file as the default branch has it, and the
+# job runs scripts/check-scope as the pull request's base has it, so a pull
+# request cannot change the check. It never checks out the pull request's
+# code, and its token can only read.
 on:
   pull_request_target:
+    # Only the branch whose ruleset requires this check (M3_DESIGN §11).
+    branches: [m3-4-test]
     types: [opened, synchronize, reopened, edited]
 
 permissions:
