@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Fails when a pull request changes anything but examples/*.impl.wrt. CI runs
+# it as the required `scope` check from the base branch, so a pull request
+# cannot change it; one that fails it merges only when an admin merges it by
+# hand (D46, M3_DESIGN §11).
+#
+#   scripts/check-scope --changed N < FILES
+#
+# FILES has one line per file the GitHub API lists for the pull request:
+# status, path and previous path (empty unless renamed), separated by tabs, as
+# jq's @tsv writes them. N is the pull request's changed_files. A list shorter
+# than N fails, because the API stops listing after 3000 files.
+#
+# Exit codes: 0 only implementations changed, 1 otherwise, 2 usage.
+set -euo pipefail
+
+usage() {
+  sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+  exit 2
+}
+
+changed=
+while (($# > 0)); do
+  case $1 in
+  --changed)
+    (($# >= 2)) || usage
+    changed=$2
+    shift
+    ;;
+  *) usage ;;
+  esac
+  shift
+done
+[[ $changed =~ ^[0-9]+$ ]] || usage
+
+# @tsv writes a tab, newline or backslash in a name as a backslash escape, so
+# a name with a backslash is not an implementation.
+implementation() { [[ $1 =~ ^examples/[^/\\]+\.impl\.wrt$ ]]; }
+
+failed=0
+listed=0
+while IFS=$'\t' read -r status path previous; do
+  listed=$((listed + 1))
+  for name in "$path" ${previous:+"$previous"}; do
+    if ! implementation "$name"; then
+      printf '(scope :status failed :file "%s" :change %s)\n' "${name//\"/\\\"}" "$status"
+      failed=1
+    fi
+  done
+done
+
+if ((listed < changed)); then
+  printf '(scope :status failed :reason "listed %d of %d files")\n' "$listed" "$changed"
+  failed=1
+fi
+((failed == 1)) || printf '(scope :status ok :files %d)\n' "$listed"
+exit "$failed"
