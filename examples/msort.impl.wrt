@@ -18,6 +18,7 @@
                 (cons first-left (merge-sorted (rest left) right))
                 (cons first-right (merge-sorted left (rest right))))))))
 
+; m3-4 test: stale after the base moves.
 (defn msort [xs : (Vec i64)] -> (Vec i64)
   (:effects [])
   (:ensures (sorted? result) (perm? result xs) (= (len result) (len xs)))
