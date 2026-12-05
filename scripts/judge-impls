@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Judges each examples/X.impl.wrt against examples/X.spec.wrt with
+# `warrant conform`. CI runs it as the required `judge` check, so an
+# implementation merges only when this passes (D46, M3_DESIGN §11).
+#
+#   scripts/judge-impls [--base REV] [--warrant PATH]
+#
+# It fails when an implementation that REV has is gone, when an
+# implementation is not a regular file or has no spec, and when a `conform`
+# exits with anything but 0, including 4 (no valid timing). REV defaults to
+# origin/main. Without --warrant it builds the release binary first.
+#
+# Exit codes: 0 every implementation conforms, 1 otherwise, 2 usage or build.
+set -euo pipefail
+
+usage() {
+  sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+  exit 2
+}
+
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+
+base=origin/main
+warrant=
+while (($# > 0)); do
+  case $1 in
+  --base)
+    (($# >= 2)) || usage
+    base=$2
+    shift
+    ;;
+  --warrant)
+    (($# >= 2)) || usage
+    warrant=$2
+    shift
+    ;;
+  *) usage ;;
+  esac
+  shift
+done
+git rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=main
+if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+  echo "judge-impls: no base commit $base" >&2
+  exit 2
+fi
+
+if [ -z "$warrant" ]; then
+  cargo build --release --locked >&2 || exit 2
+  warrant=$root/target/release/warrant
+fi
+
+failed=0
+fail() {
+  printf '(judge :impl "%s" :status failed :reason "%s")\n' "$1" "$2"
+  failed=1
+}
+
+# A pull request that only deletes an implementation needs no review, so it
+# must not pass as "nothing left to judge".
+while IFS= read -r gone; do
+  [ -n "$gone" ] && fail "$gone" "deleted"
+done < <(git diff --name-only --no-renames --diff-filter=D "$base" HEAD -- 'examples/*.impl.wrt')
+
+shopt -s nullglob
+for impl in examples/*.impl.wrt; do
+  spec=${impl%.impl.wrt}.spec.wrt
+  if [ -L "$impl" ] || [ ! -f "$impl" ]; then
+    fail "$impl" "not a regular file"
+    continue
+  fi
+  if [ -L "$spec" ] || [ ! -f "$spec" ]; then
+    fail "$impl" "no spec $spec"
+    continue
+  fi
+  # The runner is still busy from the build, so wait longer than the default
+  # for the load to drop (D38). The judge gets only PATH, as in the loop.
+  code=0
+  env -i PATH="$PATH" "$warrant" conform "$spec" "$impl" --attempts 10 --wait-s 30 || code=$?
+  printf '(judge :impl "%s" :code %d)\n' "$impl" "$code"
+  ((code == 0)) || failed=1
+done
+exit "$failed"

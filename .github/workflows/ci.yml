@@ -40,6 +40,22 @@ jobs:
           name: verify
           path: target/verify/
 
+  # The required check that decides whether an implementation merges (D46).
+  # It has no `if:`, because a skipped job counts as passed.
+  judge:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Install z3
+        run: .github/install-z3.sh
+      - run: scripts/judge-impls --base "${{ github.event.pull_request.base.sha || github.event.before }}"
+
   bench:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
