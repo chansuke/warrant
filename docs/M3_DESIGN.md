@@ -1,6 +1,6 @@
 # M3 設計: 仕様からマージまでのループ
 
-最終更新: 2026-12-02（M3-0 承認、M3-1 から M3-3 完了、M3-4 実装）
+最終更新: 2026-12-05（M3-0 承認、M3-1 から M3-4 完了）
 
 M3 では、人間が仕様ファイルだけを書いて承認し、エージェントが実装を書く。`warrant conform SPEC IMPL` が「実装が仕様に従う」根拠を1回で判定し、ループはその結果で直させてからマージする。
 作業の指示は `docs/HANDOFF_M3.md`、確定した判断は `docs/DESIGN.md` の Decision Log（D33 以降）にある。
@@ -280,8 +280,23 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 
 - 判定の予算: 同じ実装でも、ランナーによって `judge` が予算を超えることがある（DESIGN.md §9 の未決事項）。この表の確認で起きたら、そのまま記録する
 
-### 状態（2026-12-05、M3-4 は途中）
+### 結果（2026-12-05、テスト用のブランチ `m3-4-test`）
 
-- `scope` は一度も動いていない。`pull_request_target` のワークフローは、PR のベースではなく既定のブランチにあるファイルが使われる（2025-12-08 から、https://blog.github.com/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/ ）。公開リポジトリでは、2026-12-02 から、Actions のイベントポリシー（Settings → Actions → Policies）で許可しないと止められる（https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/ ）。`scope.yml` は `branches: [m3-4-test]` に限って main に置いた。ポリシーで許可した後に、`scope` が PR の必須のチェックとして数えられるかを確かめる。数えられなければ、この方式をやめる
-- 確かめたこと: `conform` が通らない実装の PR は、`judge` で止まった（#41）。`[skip ci]` の PR は、`ci.yml` のチェックが走らず止まった（#42、#46）。CODEOWNERS では、所有者自身の PR が止まらなかった（#37〜#39）
-- 確かめていないこと: 表の残り（`scope` で止まること、ベースが進んだ PR、人手なしのマージ）。`judge` は、ランナーで 7 回中 2 回、合格した実装でも予算を超えた（412 ms、497 ms）
+`pull_request_target` のワークフローは、PR のベースではなく既定のブランチにあるファイルが使われる（2025-12-08 から、https://blog.github.com/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/ ）。そのため `scope.yml` は、`branches: [m3-4-test]` に限って main に置いた。公開リポジトリでは、2026-12-02 から、Actions のイベントポリシーで許可しないと止められる（https://blog.github.com/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/ ）。リポジトリのポリシー（`POST /repos/{owner}/{repo}/actions/policies`、`restrict_action_events` に `pull_request_target`、`workflow_path` は `.github/workflows/scope.yml` だけ）で、`scope.yml` にだけ許可した。その後も `ci.yml` は動いている。`scope` のチェックは PR の HEAD に結びつき、必須のチェックとして数えられた。
+
+| PR の変更 | 結果 |
+|---|---|
+| 仕様ファイル | `scope` だけ失敗し、BLOCKED（#49） |
+| 判定のコード（`src/conform.rs`） | `scope` が失敗し、BLOCKED（#50） |
+| ワークフロー（`ci.yml`） | 同上（#51） |
+| `scripts/check-scope` | `scope` だけ失敗し、BLOCKED（#52） |
+| CODEOWNERS を足す | `scope` だけ失敗し、BLOCKED（#56） |
+| 実装だけで、`conform` が通らない | `judge` が証明の失敗で落ち、BLOCKED（#53） |
+| 実装だけで、`[skip ci]` | `scope` は走ったが `ci.yml` のチェックが走らず、BLOCKED（#54） |
+| 実装だけで、通った後にベースが進んだ | BEHIND（#55） |
+| 実装だけで、すべて通る | `--auto` を付けた後、人手なしでマージされた（#48） |
+
+- 止まることは、PR の状態（BLOCKED、BEHIND）で確かめた。admin はルールを免除できるので、止まる PR はマージを試していない。`--auto` を付けたのは、マージされてよい #48 だけ
+- 確かめていないこと: admin が手でマージする経路（`gh pr merge --admin`）。止まった PR を人間が認めて入れる手順で、M3-4 では使わなかった
+- 判定の予算: 正しい実装を判定した CI の実行 15 回のうち 4 回（412、497、410、414 ms）が予算の 400 ms を超えた（DESIGN.md §9 の未決事項）。このままでは、通る実装の PR が人手なしでマージされるかは、実行するランナーで変わる
+- 採らなかった方式の試み（#37〜#46）では、CODEOWNERS が所有者自身の PR を止めず、#37〜#39 は `--auto` を付けていたので、外すまでの間マージされうる状態だった
