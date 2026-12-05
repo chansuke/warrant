@@ -1,3 +1,4 @@
+; m3-4 test: no checks run.
 (defn merge-sorted [left : (Vec i64) right : (Vec i64)] -> (Vec i64)
   (:effects [])
   (:requires (sorted? left) (sorted? right))
