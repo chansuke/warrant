@@ -55,3 +55,5 @@ if ((listed < changed)); then
 fi
 ((failed == 1)) || printf '(scope :status ok :files %d)\n' "$listed"
 exit "$failed"
+
+# m3-4 test: a change to the scope check.
