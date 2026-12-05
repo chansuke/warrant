@@ -28,3 +28,4 @@
         (let [middle (/ size 2)]
           (merge-sorted (msort (slice xs 0 middle))
                         (msort (slice xs middle size)))))))
+; m3-4 test: an implementation change.
