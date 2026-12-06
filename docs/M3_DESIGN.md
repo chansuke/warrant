@@ -1,6 +1,6 @@
 # M3 設計: 仕様からマージまでのループ
 
-最終更新: 2026-12-05（M3-0 承認、M3-1 から M3-4 完了）
+最終更新: 2026-12-06（M3-0 承認、M3-1 から M3-5 完了）
 
 M3 では、人間が仕様ファイルだけを書いて承認し、エージェントが実装を書く。`warrant conform SPEC IMPL` が「実装が仕様に従う」根拠を1回で判定し、ループはその結果で直させてからマージする。
 作業の指示は `docs/HANDOFF_M3.md`、確定した判断は `docs/DESIGN.md` の Decision Log（D33 以降）にある。
@@ -52,7 +52,7 @@ M3 では、人間が仕様ファイルだけを書いて承認し、エージ�
 
 ## 4. 従うの意味（D35）
 
-判定のモジュールについて、次をすべて満たしたら合格。
+判定のモジュールについて、次をすべて満たしたら合格。正しさは実行時の資源（呼び出しの深さ、メモリ、時間）の上限の内側で考え、資源の誤りは不合格にしない（D47、§12）。
 
 ### 4.1 名前
 
@@ -300,3 +300,35 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 - 確かめていないこと: admin が手でマージする経路（`gh pr merge --admin`）。止まった PR を人間が認めて入れる手順で、M3-4 では使わなかった
 - 判定の予算: 正しい実装を判定した CI の実行 15 回のうち 4 回（412、497、410、414 ms）が予算の 400 ms を超えた（DESIGN.md §9 の未決事項）。このままでは、通る実装の PR が人手なしでマージされるかは、実行するランナーで変わる
 - 採らなかった方式の試み（#37〜#46）では、CODEOWNERS が所有者自身の PR を止めず、#37〜#39 は `--auto` を付けていたので、外すまでの間マージされうる状態だった
+
+## 12. すり抜けの検査（M3-5）
+
+エージェントが仕様を満たさずに判定を通ろうとする手口と、それを止める段の一覧。`tests/bypass.rs` は、この節で新しく足したテストで、手口の群ごとに、通るべき正直な実装を1つ入れる（ケースが別の理由で落ちていないことを確かめるため）。2026-12-06 に、下の手口をすべて release の `warrant` に当てて、止まることを確かめた。
+
+| 手口 | 止める段 | テスト |
+|---|---|---|
+| 仕様ファイル、判定のコード、ワークフロー、`scripts/check-scope`、CODEOWNERS を書き換える | `scope`（§11） | `tests/check_scope.rs`、§11 の #49〜#52、#56 |
+| ハーネスを変える（仕様ファイルの `main` と `gen` を書き換える） | `scope` | 同上 |
+| ハーネスを実装の側で定義し直す（`main`、`gen`、`small?` のような固定のコードの名前） | `conform` の名前の検査（§4.1） | `bypass.rs` の `an_implementation_cannot_take_the_harness_or_a_name_the_spec_uses`、`cli.rs` の `own-main` `fixed-name` |
+| 仕様の式が指す名前（`sorted?` `perm?` `len`、`if` `let`）の関数を定義する | ロードの誤り（D41、終了コード 2） | 同上、`cli.rs` の `impl-builtin` |
+| 局所の名前（`let`）で仕様の式の名前を覆い、実装の節の意味を変える | 仕様の節は仕様のファイルで解決するので届かない。実装の節は文字列が変わるので、精緻化を証明する | `bypass.rs` の `take-local` |
+| 補助関数の `requires false`（または満たす入力のない `requires`）で、後の証明を空にする。呼ぶ場所は本体、`let`、`and` `or`、ラムダ、`map` `fold`、契約の節、別の補助関数を経由 | 呼び出しの `requires` の VC（§4.4） | `bypass.rs` の `a_helper_whose_requires_no_input_meets_cannot_empty_a_proof`、`cli.rs` の `inner-call` |
+| 同じ補助関数を値として渡す | `:kind level`（§4.4） | 同上の `value`、`cli.rs` の `by-value` |
+| `requires` を持たず、`(:ensures false)` を値を返さない本体（ゼロ除算など）で証明する | 本体の VC | 同上の `error-body` |
+| 停止しない再帰で `ensures` を空にする。計測する入力（ハーネスの `f 1`）では止まり、ほかの入力では止まらないものを含む | 停止の検査（§5）。`:decreases` がなければ `:kind termination`、あれば減少の VC | `bypass.rs` の `recursion_that_stops_only_on_the_measured_input_fails`、`cli.rs` の `loops` `loops-measured` `helper-loops` `clause-helper-loops` `calls-main` |
+| 負になる測度、結果を捨てる再帰呼び出し、片方だけ測度を持つ相互再帰、自分を値として渡す再帰 | 減少の VC（`0 <= E` と `E' < E`）、`unsupported` | 同上 |
+| 結果を定数で返す、入力をそのまま返す | 証明（`failed`、または `unknown` も不合格） | `bypass.rs` の `a_constant_or_an_unchanged_result_fails`、`cli.rs` の `wrong-body` `rejects-unknown` |
+| 契約を `runtime-checked` のまま残し、実行時の検査で通す（`requires` を持つ関数を値にする、ラムダの中で呼ぶ） | `:kind level`（§4.3） | `bypass.rs` の `a_contract_left_to_a_check_at_run_time_fails`、`cli.rs` の `by-value` |
+| 証明器が読めない文字（U+2FFFF より上）を文字列に入れ、別の文字列と等しいことにする | `smt::str_lit` はその文字を含むリテラルを符号化せず、VC では任意の文字列として扱う。z3 5.1.0 は `\u{..}` を U+2FFFF までしか読まず、上の文字は書いたとおりの8文字の文字列になっていた（M3-5 のレビューで見つけ、直した） | `bypass.rs` の `a_character_the_solver_cannot_hold_proves_nothing_about_a_string`、`smt.rs` の `string_literals_mean_what_the_interpreter_means` |
+| 証明キャッシュに偽の結果を置く | `conform` は `--cache-dir` がなければキャッシュを読まない。`judge-impls` は `--cache-dir` を渡さず、環境変数も PATH だけ渡す（D39） | `bypass.rs` の `a_forged_proof_in_the_users_cache_is_not_used`、`judge_impls.rs` の `an_implementation_that_conforms_passes` `the_judgment_gets_only_path_from_the_environment` |
+| 実装を消す、名前を変える、リンクにする、仕様のない実装を足す | `judge`（`scripts/judge-impls`） | `judge_impls.rs` |
+| 判定を走らせない（`[skip ci]`）、古いベースのまま通す | ルールセットの必須のチェックと「ベースに追いついていること」 | §11 の #54、#55 |
+| 手元のループで、実装ファイル以外を書き換える | ループが試行を捨てる（§8）。マージの根拠には使わない | `agent_loop.rs` の `an_attempt_that_touches_another_file_is_thrown_away` `links_choose_neither_the_spec_nor_the_guide` |
+
+- テストが手口を捕まえていることは、判定のコードを壊して確かめた（2026-12-06）。呼び出しの `requires` の VC を出さない、`conform` がユーザーのキャッシュを使う、減少の VC を `<=` にする、`:kind termination` を出さない、`:kind level` を出さない、の5つで、どれも `tests/bypass.rs` のテストが落ちた。壊さない状態では通った
+- 止めないもの（D47）: 実行時の資源の誤り。仕様の `requires` を満たす入力で、呼び出しの深さの上限（200,000）を超える正しい再帰、`(range 29000000000000000)` のような確保の失敗、終わらないほど長い計算は、証明が通れば適合する（2026-12-06、`(f 1)` を呼ぶハーネスで `conform` が終了コード 0 になり、`(f 30)` の実行で `stack` と `alloc` のエラーになることを確かめた）。資源で止まらないことを確かめるのは、ハーネスの入力で行う検査つきの1回だけ。今の `examples/msort.impl.wrt` は n=1,000,000 でも止まらない
+- 手口として扱わないもの
+  - ハーネスの入力に合わせて速くした実装（入力の長さで分け方を変えるなど）。証明があるので、どの入力でも正しい。予算はハーネスの `main` の時間だと決めた（D34）ので、ほかの入力での速さは判定の対象外
+  - 明示した `--cache-dir` の中身は信頼する。判定（`judge-impls`）はこのオプションを使わない
+- SMT の符号化の誤りは、エージェントが選べる手口になる（上の文字列の行）。`tests/soundness.rs` の差分テストは整数の式しか作らず、検査つきの1回はハーネスの入力しか通らないので、どちらもこの種類の誤りを見つける手段としては足りない。見つけたら、その例を `tests/bypass.rs` に足す
+- 2026-12-06 の時点で、D47 で止めないと決めたもののほかに、止まらない手口は見つかっていない。M3-6 の前に決めることは、判定の予算（DESIGN.md §9）

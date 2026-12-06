@@ -55,6 +55,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `tests/agent_loop.rs` | `scripts/agent-loop` を、偽のエージェント、判定、ビルドで動かすテストと、`docs/agent-guide.md` の例の証明 |
 | `tests/judge_impls.rs` | 必須のチェック `judge` の `scripts/judge-impls` を、偽の `warrant` で動かすテスト |
 | `tests/check_scope.rs` | 必須のチェック `scope` の `scripts/check-scope` に、PR で変わったファイルの一覧を渡すテスト |
+| `tests/bypass.rs` | 仕様を満たさずに `conform` を通ろうとする手口が止まることのテスト（M3-5、M3_DESIGN §12） |
 | `formal/` | Lean（契約省略の健全性）と TLA+（証明キャッシュ、並列 discharge） |
 | `examples/` | `msort`（目標プログラム）、`sum_sq`（オーバーフロー）、`effect_leak`（エフェクト漏れ） |
 
