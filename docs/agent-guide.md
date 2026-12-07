@@ -10,7 +10,9 @@ every `lisp` block here with `warrant check`.
 In the spec, a `defn` without a body is an obligation: you write it, with
 the same parameter names, types and return type. A `defn` with a body is
 fixed code. `main` is the harness; its `(:budget (wall-ms N))` is the limit
-for the median of 10 runs, on all cores.
+for the median of 10 runs, on all cores, of a machine where a fixed
+calibration program takes a known time. On a slower machine the limit grows
+with the calibration's time, and the output shows it as `:limit-ms`.
 
 Your file holds only `defn` forms: each obligation, and any helpers you
 want. Do not define a name the spec gives a body, such as `main`, or the
