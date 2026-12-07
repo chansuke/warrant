@@ -640,6 +640,12 @@ impl ConformOpts {
 /// Timed runs of the harness in each measurement, after one warm-up (D38).
 const CONFORM_RUNS: usize = 10;
 
+/// The calibration program, which is part of the binary and always loads.
+fn calibration_module() -> Module {
+    let (forms, spans) = sexp::parse_all_spanned(conform::CALIBRATION).expect("the calibration parses");
+    ast::lower(&forms, &spans).expect("the calibration loads")
+}
+
 /// Judges IMPL in the order of D37; a stage that fails ends it.
 fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
     let o = match ConformOpts::parse(opts) {
@@ -741,17 +747,22 @@ fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
         return run_failed(&e);
     }
     let prog = Program::new(&judged.module, &Checks::new(&judged.module, Mode::Auto, Some(&levels)));
+    let calibration = calibration_module();
+    let calibration = Program::new(&calibration, &Checks::new(&calibration, Mode::Off, None));
+    // In turns, so a change in the machine's speed reaches both (D48).
     let time = || {
-        let mut wall = Vec::with_capacity(CONFORM_RUNS);
+        let (mut wall, mut cal) = (Vec::with_capacity(CONFORM_RUNS), Vec::with_capacity(CONFORM_RUNS));
         for round in 0..=CONFORM_RUNS {
-            let mut it = Interp::new(&prog, false);
-            let t = Instant::now();
-            pool.call_main(&mut it)?;
-            if round > 0 {
-                wall.push(t.elapsed().as_nanos());
+            for (p, out) in [(&calibration, &mut cal), (&prog, &mut wall)] {
+                let mut it = Interp::new(p, false);
+                let t = Instant::now();
+                pool.call_main(&mut it)?;
+                if round > 0 {
+                    out.push(t.elapsed().as_nanos());
+                }
             }
         }
-        Ok(wall)
+        Ok((wall, cal))
     };
     #[expect(clippy::disallowed_methods, reason = "D38 waits for the load average to fall, and nothing signals that")]
     let wait = || std::thread::sleep(o.wait);
@@ -760,7 +771,8 @@ fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
         Err(e) => return run_failed(&e),
     };
     let limit = judged.module.get("main").and_then(|d| d.spec.budget.as_ref()).and_then(|b| b.wall_ms);
-    let (budget, measured) = conform::judge_budget(&o.protocol, limit.expect("a valid spec has a budget"), &attempts);
+    let (budget, measured) =
+        conform::judge_budget(&o.protocol, limit.expect("a valid spec has a budget"), conform::CALIBRATION_REFERENCE_NS, &attempts);
     let rest = format!("{}\n  (threads {}) (runs {})\n  {}", proofs, pool.threads(), CONFORM_RUNS, measured);
     let (status, code) = match budget {
         conform::Budget::Ok => ("ok", 0),
