@@ -1040,7 +1040,10 @@ fn conform_accepts_msort_and_its_wisp_view() {
     if std::path::Path::new("/proc/loadavg").exists() {
         assert_eq!(o.code, 0, "{}", o.stdout);
         assert!(o.stdout.starts_with("(conform :status ok"), "{}", o.stdout);
-        assert!(o.stdout.contains("(budget :status ok :wall-ms 60000 :median-ms "), "{}", o.stdout);
+        // The budget follows the speed of the machine, by the calibration (D48).
+        let budget = &o.stdout[o.stdout.find("(budget ").expect("a budget")..];
+        assert!(budget.starts_with("(budget :status ok :wall-ms 60000 :reference-ms "), "{}", o.stdout);
+        assert!(budget.contains(" :calibration-ms ") && budget.contains(" :limit-ms ") && budget.contains(" :median-ms "), "{}", o.stdout);
         let o = conform("conform-slow", &spec.replace("60000", "1"), &imp, ANY_LOAD);
         assert_eq!(o.code, 3, "{}", o.stdout);
         assert!(o.stdout.starts_with("(conform :status over-budget") && o.stdout.contains(" :over-ms "), "{}", o.stdout);

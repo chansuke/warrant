@@ -39,7 +39,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `src/verify.rs` | VC を並列にソルバに渡し（キャッシュ経由）、`(smt ...)` の集計を作る。結果から節ごとのレベルを決める `levels` と、再帰する関数の停止を判定する `termination` |
 | `src/contracts.rs` | 節ごとの検証レベル（proved / runtime-checked）の型と、モードから実行時に検査する節を決める `Checks` |
 | `src/spec.rs` | 仕様ファイル（D33）の検査。ハーネスと予算、義務の `:effects`、契約の式が呼ぶ関数（`structure`）と、仕様の VC と `requires` の充足可能性（`proofs`）。誤りは `:kind spec` |
-| `src/conform.rs` | 実装が仕様に従うかの判定（D35）: 名前と型の照合、判定のモジュールと精緻化の確認用の関数、証明の結果の判定。計測の手順と予算の判定（D38）。実行と出力は `main.rs` の `conform` |
+| `src/conform.rs` | 実装が仕様に従うかの判定（D35）: 名前と型の照合、判定のモジュールと精緻化の確認用の関数、証明の結果の判定。計測の手順と予算の判定（D38）、較正のプログラム（`src/calibration.wrt`）の時間による予算の伸縮（D48）。実行と出力は `main.rs` の `conform` |
 | `src/specdiff.rs` | 仕様差分ガード。節ごとの変更と判定（weakened / strengthened / refined / new）、精緻化の SMT 証明 |
 | `src/cache.rs` | VC 単位の証明キャッシュ（既定 `~/.cache/warrant/proofs`、キーはソルバの fingerprint とスクリプト） |
 | `src/ir.rs` | 実行用 IR。`Program::new` が `Module` をスロットの環境にコンパイルし、`Checks` が残す節だけを含める |

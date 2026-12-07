@@ -369,6 +369,16 @@ impl Judged {
     }
 }
 
+/// The program timed next to the harness, on the same machine and threads,
+/// so a budget is judged against how fast that machine is (D48). It is
+/// fixed: changing it, or the runtime under it, changes every budget.
+pub const CALIBRATION: &str = include_str!("calibration.wrt");
+
+/// The median time of `CALIBRATION` on the machine the budgets were set on
+/// (24 cores, all threads). A budget of N ms means N ms there. It is the
+/// median of five `conform` runs on msort at a load average under 3.
+pub const CALIBRATION_REFERENCE_NS: u128 = 38_225_000;
+
 /// How the harness is measured (D38).
 pub struct Protocol {
     /// A measurement counts only if the load average is at most this
@@ -378,17 +388,22 @@ pub struct Protocol {
     pub attempts: u64,
 }
 
-/// One measurement: the sorted wall times, and the load average around it
-/// where the system reports one.
+/// One measurement: the sorted wall times of the harness and of the
+/// calibration, and the load average around it where the system reports one.
 pub struct Attempt {
     pub wall: Vec<u128>,
+    pub calibration: Vec<u128>,
     pub load: [Option<f64>; 2],
+}
+
+fn median(sorted: &[u128]) -> u128 {
+    sorted[sorted.len() / 2]
 }
 
 impl Attempt {
     /// As `bench` takes it.
     pub fn median(&self) -> u128 {
-        self.wall[self.wall.len() / 2]
+        median(&self.wall)
     }
 
     fn valid(&self, p: &Protocol) -> bool {
@@ -399,9 +414,10 @@ impl Attempt {
         let load = self.load.map(|l| l.map_or("unavailable".into(), |l| format!("{:.2}", l)));
         let wall: Vec<String> = self.wall.iter().map(|ns| crate::profile::ms(*ns)).collect();
         format!(
-            "(attempt :valid {} :median-ms {} :load-before {} :load-after {} :wall-ms ({}))",
+            "(attempt :valid {} :median-ms {} :calibration-ms {} :load-before {} :load-after {} :wall-ms ({}))",
             self.valid(p),
             crate::profile::ms(self.median()),
+            crate::profile::ms(median(&self.calibration)),
             load[0],
             load[1],
             wall.join(" ")
@@ -418,12 +434,13 @@ pub enum Budget {
 }
 
 /// Calls `time` until a measurement counts, `wait`ing in between. Only the
-/// load decides that, never the times, so a slow run is not retried.
+/// load decides that, never the times, so a slow run is not retried. `time`
+/// returns the wall times of the harness and of the calibration.
 pub fn measure<E>(
     p: &Protocol,
     mut load: impl FnMut() -> Option<f64>,
     mut wait: impl FnMut(),
-    mut time: impl FnMut() -> Result<Vec<u128>, E>,
+    mut time: impl FnMut() -> Result<(Vec<u128>, Vec<u128>), E>,
 ) -> Result<Vec<Attempt>, E> {
     let mut out: Vec<Attempt> = Vec::new();
     for i in 0..p.attempts {
@@ -431,9 +448,10 @@ pub fn measure<E>(
             wait();
         }
         let before = load();
-        let mut wall = time()?;
+        let (mut wall, mut calibration) = time()?;
         wall.sort_unstable();
-        out.push(Attempt { wall, load: [before, load()] });
+        calibration.sort_unstable();
+        out.push(Attempt { wall, calibration, load: [before, load()] });
         if out.last().is_some_and(|a| a.valid(p)) {
             break;
         }
@@ -441,14 +459,23 @@ pub fn measure<E>(
     Ok(out)
 }
 
-/// Judges the budget by the measurement that counts, and describes all.
-pub fn judge_budget(p: &Protocol, limit_ms: f64, attempts: &[Attempt]) -> (Budget, String) {
+/// Judges the budget by the measurement that counts, and describes all. A
+/// budget of `wall_ms` on the machine where the calibration took
+/// `reference_ns` is scaled by how long it took in that measurement (D48).
+pub fn judge_budget(p: &Protocol, wall_ms: f64, reference_ns: u128, attempts: &[Attempt]) -> (Budget, String) {
     let valid = attempts.iter().find(|a| a.valid(p));
-    let (budget, found) = match valid.map(Attempt::median) {
+    let (budget, found) = match valid {
         None => (Budget::Inconclusive, String::new()),
-        Some(ns) => {
+        Some(a) => {
+            let (ns, calibration) = (a.median(), median(&a.calibration));
+            let limit_ms = wall_ms * calibration as f64 / reference_ns as f64;
             let over = ns as f64 / 1e6 - limit_ms;
-            let found = format!(" :median-ms {}", crate::profile::ms(ns));
+            let found = format!(
+                " :calibration-ms {} :limit-ms {:.3} :median-ms {}",
+                crate::profile::ms(calibration),
+                limit_ms,
+                crate::profile::ms(ns)
+            );
             if over > 0.0 {
                 (Budget::Exceeded, format!("{} :over-ms {:.3}", found, over))
             } else {
@@ -462,15 +489,19 @@ pub fn judge_budget(p: &Protocol, limit_ms: f64, attempts: &[Attempt]) -> (Budge
         Budget::Inconclusive => "inconclusive",
     };
     let rows: String = attempts.iter().map(|a| format!("\n    {}", a.to_sexp(p))).collect();
-    (budget, format!("(budget :status {} :wall-ms {}{} :load-max {} :attempts ({}))", status, limit_ms, found, p.load_max, rows))
+    let head = format!("(budget :status {} :wall-ms {} :reference-ms {}", status, wall_ms, crate::profile::ms(reference_ns));
+    (budget, format!("{}{} :load-max {} :attempts ({}))", head, found, p.load_max, rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MS: u128 = 1_000_000;
+
     /// Measures with the given load averages, in the order they are read,
-    /// and wall times in ms, one per attempt. Returns the verdict, the
+    /// and wall times in ms, one per attempt, while the calibration takes
+    /// as long as on the reference machine. Returns the verdict, the
     /// attempts made and the waits.
     fn judged(loads: &[Option<f64>], walls: &[u128], limit_ms: f64) -> (Budget, usize, usize) {
         let p = Protocol { load_max: 6.0, attempts: 3 };
@@ -479,10 +510,34 @@ mod tests {
             &p,
             || *loads.next().expect("a load for each read"),
             || waits += 1,
-            || Ok(vec![walls.next().expect("a time for each attempt") * 1_000_000]),
+            || Ok((vec![walls.next().expect("a time for each attempt") * MS], vec![50 * MS])),
         )
         .expect("time never fails here");
-        (judge_budget(&p, limit_ms, &attempts).0, attempts.len(), waits)
+        (judge_budget(&p, limit_ms, 50 * MS, &attempts).0, attempts.len(), waits)
+    }
+
+    /// A machine that runs the calibration in twice the time has twice the
+    /// budget, and one that runs it in half has half.
+    #[test]
+    fn the_budget_scales_with_the_calibration() {
+        let p = Protocol { load_max: 6.0, attempts: 1 };
+        let at = |harness_ms: u128, calibration_ms: Vec<u128>| {
+            let walls = vec![harness_ms * MS; 3];
+            let attempt = Attempt { wall: walls, calibration: calibration_ms.iter().map(|c| c * MS).collect(), load: [Some(1.0); 2] };
+            judge_budget(&p, 400.0, 50 * MS, &[attempt])
+        };
+        assert_eq!(at(790, vec![99, 100, 101]).0, Budget::Ok);
+        assert_eq!(at(810, vec![99, 100, 101]).0, Budget::Exceeded);
+        assert_eq!(at(190, vec![25, 25, 25]).0, Budget::Ok);
+        assert_eq!(at(210, vec![25, 25, 25]).0, Budget::Exceeded);
+        // The median, so one slow run of the calibration does not decide.
+        assert_eq!(at(450, vec![50, 50, 900]).0, Budget::Exceeded);
+        let (_, text) = at(790, vec![99, 100, 101]);
+        assert!(
+            text.contains(":wall-ms 400 :reference-ms 50.000 :calibration-ms 100.000 :limit-ms 800.000 :median-ms 790.000"),
+            "{}",
+            text
+        );
     }
 
     #[test]
