@@ -1,3 +1,4 @@
+; An implementation of examples/msort.spec.wrt, written by an agent (M3-3).
 (defn merge-sorted [left : (Vec i64) right : (Vec i64)] -> (Vec i64)
   (:effects [])
   (:requires (sorted? left) (sorted? right))
