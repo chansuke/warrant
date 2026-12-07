@@ -1,3 +1,4 @@
+; (M3-6 check) A change to this file needs a human.
 ; The spec a human approves for msort (D40). An agent writes
 ; examples/msort.impl.wrt: msort, and any helpers and lemmas it needs.
 ; `gen` and the harness `main` are fixed code the implementation may not change.
