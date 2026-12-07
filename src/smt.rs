@@ -57,10 +57,17 @@ pub fn quote_sym(name: &str) -> String {
     out
 }
 
-pub fn str_lit(s: &str) -> String {
+/// The highest character Z3 reads in a `\u{..}` escape. Above it, the escape
+/// is the text it is written with, so a string literal would mean another
+/// string (2026-12-06, Z3 5.1.0).
+pub const MAX_CHAR: char = '\u{2ffff}';
+
+/// The SMT literal for `s`, or `None` when `s` has a character Z3 cannot hold.
+pub fn str_lit(s: &str) -> Option<String> {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
+            c if c > MAX_CHAR => return None,
             '"' => out.push_str("\"\""),
             // Z3 reads `\u{..}` in a literal as an escape, so a backslash is one too.
             '\\' => out.push_str("\\u{5c}"),
@@ -69,7 +76,7 @@ pub fn str_lit(s: &str) -> String {
         }
     }
     out.push('"');
-    out
+    Some(out)
 }
 
 /// The string that an SMT literal stands for, as Z3 prints it in a model:
@@ -144,8 +151,8 @@ mod tests {
     fn string_literals_mean_what_the_interpreter_means() {
         let Some(z) = crate::solver::Z3::find_for_test(2000) else { return };
         use crate::solver::{Outcome, Solver};
-        for (lit, len) in [("\\u{41}", 6), ("a\"b", 3), ("\\", 1), ("é", 1)] {
-            let script = format!("(assert (not (= (str.len {}) {})))", str_lit(lit), len);
+        for (lit, len) in [("\\u{41}", 6), ("a\"b", 3), ("\\", 1), ("é", 1), ("\u{2ffff}", 1)] {
+            let script = format!("(assert (not (= (str.len {}) {})))", str_lit(lit).unwrap(), len);
             assert_eq!(z.check(&script, &[]).unwrap(), Outcome::Proved, "{:?}", lit);
         }
     }
@@ -153,13 +160,14 @@ mod tests {
     #[test]
     fn string_values_undo_string_literals() {
         for s in ["", "a\"b\"\"", "\\", "\\u{41}", "\n\té😀", "}{", "\\u{", "("] {
-            assert_eq!(str_value(&str_lit(s)).as_deref(), Some(s));
+            assert_eq!(str_value(&str_lit(s).unwrap()).as_deref(), Some(s));
         }
         // Z3 prints a backslash as it is, and may hold a surrogate.
         for (lit, s) in [("\"\\\"", "\\"), ("\"\\u{d800}\"", "\\u{d800}"), ("\"\\u{zz}\"", "\\u{zz}")] {
             assert_eq!(str_value(lit).as_deref(), Some(s));
         }
         assert_eq!(str_value("12"), None);
+        assert_eq!(str_lit("a\u{30000}"), None);
     }
 
     #[test]

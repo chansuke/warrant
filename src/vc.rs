@@ -816,7 +816,8 @@ impl<'a> Exec<'a> {
         match &e.kind {
             ExprKind::Int(n) => V::T(int_lit(*n)),
             ExprKind::Bool(b) => V::T(b.to_string()),
-            ExprKind::Str(s) => V::T(str_lit(s)),
+            // A string Z3 cannot hold is some string, which proves less.
+            ExprKind::Str(s) => str_lit(s).map_or_else(|| self.fresh_val(&t, "str"), V::T),
             ExprKind::Local(n) => env.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone()).expect("lower resolved every local"),
             ExprKind::Global(i) => V::F(FnV::Global(*i)),
             ExprKind::Builtin(b) => {

@@ -83,7 +83,8 @@ fn an_implementation_that_conforms_passes() {
     let out = r.judge();
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert!(out.stdout.contains("(judge :impl \"examples/a.impl.wrt\" :code 0)"), "{}", out.stdout);
-    assert!(r.calls().starts_with("conform examples/a.spec.wrt examples/a.impl.wrt "), "{}", r.calls());
+    // No --cache-dir: an agent can write to any cache the judge would read (D39).
+    assert_eq!(r.calls(), "conform examples/a.spec.wrt examples/a.impl.wrt --attempts 10 --wait-s 30\n");
 }
 
 #[test]
