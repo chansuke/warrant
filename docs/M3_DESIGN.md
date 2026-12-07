@@ -259,7 +259,7 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 - `judge` は `ci.yml` のジョブで、`pull_request` で PR をベースにマージした状態に対して動く。PR の版の `ci.yml` が動くが、それを変える PR は `scope` で止まる。`scripts/judge-impls --base BASE` は、release の `warrant` をビルドし、`examples/X.impl.wrt` ごとに `examples/X.spec.wrt` で `conform` を行う。判定に渡す環境変数は PATH だけ。ビルドで負荷が上がった直後なので、`--attempts 10 --wait-s 30` で待つ。終了コード 4 も不合格にする
 - 実装が1つもなければ、判定するものがなくて通ってしまう。そのため、ベースにあった実装の削除と名前の変更は不合格にする。仕様だけで実装がまだないことは許す（人間が仕様の PR を先に入れる）
 - `judge` と `scope` には `if:` を付けない。スキップしたジョブは成功と数えられるので、条件を付けると、走らなかった判定で通ってしまう
-- マージは GitHub の自動マージが行う。PR を作るときに `gh pr merge --auto --squash` を付けると、必須のチェックがそろったところでマージされる。リポジトリの `allow_auto_merge` を有効にしたが、main への PR には付けない（M3-6 まで）
+- マージは GitHub の自動マージが行う。PR を作るときに `gh pr merge --auto --squash` を付けると、必須のチェックがそろったところでマージされる。リポジトリの `allow_auto_merge` を有効にした。main では M3-6 から使う（§13）
 
 ### 採らなかった方式（2026-12-05 に試した）
 
@@ -334,3 +334,21 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 - SMT の符号化の誤りは、エージェントが選べる手口になる（上の文字列の行）。`tests/soundness.rs` の差分テストは整数の式しか作らず、検査つきの1回はハーネスの入力しか通らないので、どちらもこの種類の誤りを見つける手段としては足りない。見つけたら、その例を `tests/bypass.rs` に足す
 - 2026-12-06 の時点で、D47 で止めないと決めたもののほかに、止まらない手口は見つかっていない
 - 較正（D48、§7）はエージェントから変えられない。`src/calibration.wrt` と `CALIBRATION_REFERENCE_NS` は `scope` で守るファイルにあり、実装ファイルは較正と別のプログラムとして走る
+
+## 13. 自動マージ（M3-6、D49）
+
+main を、§11 のテスト用のブランチと同じ条件で守り、実装だけを変える PR を人手なしでマージする。
+
+- main のルールセット: 削除と force-push の禁止、PR の必須（承認の数は 0）、必須のチェック `test` `lean` `tla` `judge` `scope`（発行元は GitHub Actions）、ベースに追いついていること、マージは squash だけ。ルールを免除できるのは admin だけで、PR のマージに限る
+- `scope.yml` の対象のブランチに main を足した。`pull_request_target` は既定のブランチ（main）の `scope.yml` を使うので、この変更は main に入った後に効く。そのため、ルールセットに `scope` を足すのは、この変更を main に入れた後にする
+- 実行主体
+  - 実装を書くのはエージェント（手元のループ、§10）。GitHub の認証は渡さない（D39）
+  - PR を作り、自動マージを付けるのは人間。ループの合格はマージの根拠にしないので、人間が見るのは、変えたファイルが実装だけであることまで
+  - 判定は保護したワークフロー（`judge`、`scope`）が行い、マージは GitHub の自動マージが行う。人間の承認は要らない
+  - 実装でないファイルを変える PR（仕様、判定のコード、ワークフロー、文書を含む、開発の変更すべて）は `scope` で止まる。人間（admin）が中身を確かめて `gh pr merge --admin --squash` で入れる
+- 起動の手順（`X` は仕様の名前）
+  1. `scripts/agent-loop examples/X.spec.wrt` を走らせ、終了コード 0 と最後の `(result :status accepted ...)` を確かめる
+  2. main から新しいブランチを作り、`OUT/accepted/X.impl.wrt` を `examples/X.impl.wrt` にコピーして、そのファイルだけをコミットする
+  3. push して、`gh pr create --base main --fill` の後に `gh pr merge --auto --squash` を付ける
+  4. 必須のチェックがそろえばマージされる。`judge` か `scope` が落ちたら PR は BLOCKED のまま残るので、閉じるか、ループに戻す
+

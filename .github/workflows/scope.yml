@@ -7,8 +7,8 @@ name: scope
 # code, and its token can only read.
 on:
   pull_request_target:
-    # Only the branch whose ruleset requires this check (M3_DESIGN §11).
-    branches: [m3-4-test]
+    # Only the branches whose rulesets require this check (M3_DESIGN §11, §13).
+    branches: [main, m3-4-test]
     types: [opened, synchronize, reopened, edited]
 
 permissions:
