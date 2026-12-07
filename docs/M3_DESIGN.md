@@ -352,3 +352,15 @@ main を、§11 のテスト用のブランチと同じ条件で守り、実装�
   3. push して、`gh pr create --base main --fill` の後に `gh pr merge --auto --squash` を付ける
   4. 必須のチェックがそろえばマージされる。`judge` か `scope` が落ちたら PR は BLOCKED のまま残るので、閉じるか、ループに戻す
 
+### 結果（2026-12-08、main）
+
+ルールセットを変えたのは、`scope.yml` の変更（#60）を main に入れた後。
+
+| PR の変更 | 結果 |
+|---|---|
+| 実装だけ（`examples/msort.impl.wrt` にコメントを1行足す） | 必須のチェックがすべて通り、`--auto` を付けた後、人手なしでマージされた（#61）。`judge` の予算は `:calibration-ms 63.695 :limit-ms 666.522 :median-ms 331.758` |
+| 仕様（`examples/msort.spec.wrt` にコメントを1行足す） | `scope` だけが落ち、ベースに追いつかせた後も BLOCKED。admin でない通常のマージは「the base branch policy prohibits the merge」で拒まれた。人間が認めた後、`gh pr merge --admin --squash` でマージした（#62） |
+
+- §11 で確かめていなかった、admin が手でマージする経路は、#62 で確かめた
+- `--auto` を付けたのは人間で、GitHub の記録では、マージした人も自動マージを付けた人になる
+
