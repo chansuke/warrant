@@ -1074,6 +1074,45 @@ impl<'a> Exec<'a> {
         V::T(term)
     }
 
+    /// `(all? f v)` as a quantifier over `k`. When `v` is a `rest` or `slice`
+    /// of another i64 vector (also of one of those), the quantifier ranges
+    /// over the indices of that vector instead, with the same meaning:
+    /// `v[k]` is `base[k + off]` for every `k`. Z3 cannot match a fact about
+    /// `base[k + off]` with a goal about `base[j]`, so a fact about the
+    /// halves of a vector told it nothing about the whole one.
+    fn all_over_base(&self, v: &str, s: &str, k: &str, elem: &str, body: &str, in_bounds: &str) -> String {
+        let mut base = v.to_string();
+        let mut offs = Vec::new();
+        while let Some(op) = self.vec_ops.get(&base) {
+            match op {
+                VecOp::Rest(b) => {
+                    offs.push("1".to_string());
+                    base = b.clone();
+                }
+                VecOp::Slice(b, lo, _) => {
+                    offs.push(lo.clone());
+                    base = b.clone();
+                }
+                _ => break,
+            }
+        }
+        // `k` must reach the body only through the element, or the
+        // substitution below would change what the body means.
+        if offs.is_empty() || body.replace(elem, "").contains(k) {
+            return format!("(forall (({k} Int)) (=> {bounds} {body}))", k = k, bounds = in_bounds, body = body);
+        }
+        let off = if offs.len() == 1 { offs.remove(0) } else { format!("(+ {})", offs.join(" ")) };
+        let body = body.replace(elem, &format!("(select (arr-{} {}) {})", s, base, k));
+        format!(
+            "(forall (({k} Int)) (=> (and (<= {off} {k}) (< {k} (+ {off} (len-{s} {v})))) {body}))",
+            k = k,
+            off = off,
+            s = s,
+            v = v,
+            body = body
+        )
+    }
+
     /// `map` / `filter` / `fold` / `all?`. The function argument is applied
     /// to an arbitrary in-bounds element `k`, so obligations inside it hold
     /// for every element. A body that needs no fresh constants (no calls,
@@ -1098,7 +1137,8 @@ impl<'a> Exec<'a> {
         let f = args.remove(0);
         let k = self.fresh_sym("k");
         self.decls.push(format!("(declare-const {} Int)", k));
-        let elem = V::T(format!("(select (arr-{} {}) {})", s, v, k));
+        let elem_term = format!("(select (arr-{} {}) {})", s, v, k);
+        let elem = V::T(elem_term.clone());
         let in_bounds = format!("(and (<= 0 {k}) (< {k} (len-{s} {v})))", k = k, s = s, v = v);
         let before = self.fresh;
         let out = match b {
@@ -1114,9 +1154,7 @@ impl<'a> Exec<'a> {
             (B::Map, V::T(body), Some(rs)) if inlinable => {
                 V::T(format!("(mk-{rs} (lambda (({k} Int)) {body}) (len-{s} {v}))", rs = rs, k = k, body = body, s = s, v = v))
             }
-            (B::All, V::T(body), _) if inlinable => {
-                V::T(format!("(forall (({k} Int)) (=> {bounds} {body}))", k = k, bounds = in_bounds, body = body))
-            }
+            (B::All, V::T(body), _) if inlinable => V::T(self.all_over_base(&v, s, &k, &elem_term, &body, &in_bounds)),
             _ => {
                 let r = self.fresh_val(ret, b.name());
                 // `fold` returns whatever its function builds, so its length
