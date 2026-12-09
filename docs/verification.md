@@ -62,7 +62,9 @@ when its code is gone or a test now catches the mistake on its own.
   encoding would prove.
 - Incidents: `d9b1d68` (backslashes and `|` in names proved wrong
   contracts), `d08c809` (a cache shipped with the source was trusted),
-  M3-5 (Z3 read a character above U+2FFFF as the text of its escape).
+  M3-5 (Z3 read a character above U+2FFFF as the text of its escape),
+  M3-7 (a slice's `lambda` and the index of an `all?` around it had the
+  same name, so the lambda captured the index).
 
 ### A new builtin works in every pass
 

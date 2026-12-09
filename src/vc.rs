@@ -480,14 +480,19 @@ impl<'a> Exec<'a> {
     // ---------- values ----------
 
     fn fresh_sym(&mut self, hint: &str) -> String {
+        debug_assert!(!hint.contains(' '), "a hint with a space could name a binder");
         self.fresh += 1;
         // Warrant symbols cannot contain spaces, so these never collide.
         quote_sym(&format!("{} {}", hint, self.fresh))
     }
 
+    /// A name bound by a `lambda`. It has two spaces and `fresh_sym` names
+    /// one, so a binder never captures a fresh constant or quantified index:
+    /// both were `|k N|` from two counters, and a slice's `lambda` captured
+    /// the index of an `all?` around it.
     fn binder(&mut self) -> String {
         self.binders += 1;
-        quote_sym(&format!("k {}", self.binders))
+        quote_sym(&format!("bound k {}", self.binders))
     }
 
     /// What holds of any value of type `t`. The limit on a vector's length
