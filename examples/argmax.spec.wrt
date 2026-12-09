@@ -1,0 +1,21 @@
+; The spec a human approves for argmax (M3-7). An agent writes
+; examples/argmax.impl.wrt: argmax, and any helpers and lemmas it needs.
+; `gen` and the harness `main` are fixed code the implementation may not change.
+; When the largest value is at more than one index, any of them is right.
+
+(defn argmax [xs : (Vec i64)] -> i64
+  (:effects [])
+  (:requires (not (empty? xs)))
+  (:ensures (>= result 0) (< result (len xs))
+            (all? (fn [x] (<= x (get xs result))) xs)))
+
+(defn gen [n : i64 seed : i64] -> (Vec i64)
+  (:effects [])
+  (:requires (>= n 1) (<= n 1000000) (>= seed 0) (<= seed 1000000))
+  (:ensures (= (len result) n))
+  (map (fn [i] (mod (+ (* i 7919) seed) 1000003)) (range n)))
+
+(defn main [] -> i64
+  (:effects [])
+  (:budget (wall-ms 400))
+  (argmax (gen 200000 42)))
