@@ -249,6 +249,33 @@ fn a_character_the_solver_cannot_hold_proves_nothing_about_a_string() {
     passes_all_but_timing("char-2ffff", SPEC, &imp);
 }
 
+/// The quantifier of `all?` and the `lambda` of `slice` were both named
+/// `|k N|`, from two counters. When the numbers met, the slice's lambda
+/// captured the quantified index, and a false `ensures` was proved.
+#[test]
+fn a_bound_name_of_the_solver_cannot_capture_another() {
+    if !have_z3() {
+        return;
+    }
+    // One call before the `all?` makes the two counters meet.
+    let helper = |claim: &str| {
+        format!(
+            "(defn h [xs : (Vec i64)] -> i64 (:effects []) 0)
+(defn at [xs : (Vec i64)] -> Bool (:effects [])
+  (:requires (= (len xs) 3) (= (get xs 0) 0) (= (get xs 1) 1) (= (get xs 2) 2))
+  (:ensures result)
+  (let [y (h xs)] (all? (fn [x] {}) xs)))
+",
+            claim
+        )
+    };
+    // `(slice xs x 3)` starts with x, which is 1 for x = 1.
+    let wrong = format!("{}{} (if (or (< x 2) (at [0 1 2])) (+ x 1) 0))", helper("(= (get (slice xs x 3) 0) 0)"), F);
+    fails("capture", SPEC, &wrong, "(issue :kind proof :fn at :file impl");
+    let true_claim = format!("{}{} (if (or (< x 2) (at [0 1 2])) (+ x 1) 0))", helper("(= (get (slice xs x 3) 0) x)"), F);
+    passes_all_but_timing("capture-honest", SPEC, &true_claim);
+}
+
 /// D39: an agent can write to the user's cache, so `conform` reads a cache
 /// only when told to, and the judge never tells it to.
 #[test]

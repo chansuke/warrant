@@ -321,6 +321,7 @@ Codex のレビューの指摘を直したスクリプトで、もう一度、�
 | 結果を定数で返す、入力をそのまま返す | 証明（`failed`、または `unknown` も不合格） | `bypass.rs` の `a_constant_or_an_unchanged_result_fails`、`cli.rs` の `wrong-body` `rejects-unknown` |
 | 契約を `runtime-checked` のまま残し、実行時の検査で通す（`requires` を持つ関数を値にする、ラムダの中で呼ぶ） | `:kind level`（§4.3） | `bypass.rs` の `a_contract_left_to_a_check_at_run_time_fails`、`cli.rs` の `by-value` |
 | 証明器が読めない文字（U+2FFFF より上）を文字列に入れ、別の文字列と等しいことにする | `smt::str_lit` はその文字を含むリテラルを符号化せず、VC では任意の文字列として扱う。z3 5.1.0 は `\u{..}` を U+2FFFF までしか読まず、上の文字は書いたとおりの8文字の文字列になっていた（M3-5 のレビューで見つけ、直した） | `bypass.rs` の `a_character_the_solver_cannot_hold_proves_nothing_about_a_string`、`smt.rs` の `string_literals_mean_what_the_interpreter_means` |
+| 束縛の名前の衝突で、偽の `ensures` を証明する。`all?` の量化の変数と `slice` の `lambda` の変数は、別の数え方でどちらも `|k N|` と名付けていた。番号が一致すると、`all?` の本体の `slice` の `lambda` が量化の変数を捕まえ、`(all? (fn [x] (= (get (slice xs x 3) 0) 0)) xs)` が `[0 1 2]` で証明された | `lambda` の変数を `|bound k N|` にし、`fresh_sym` の名前と重ならないようにした（M3-7 で仕様を試したときに見つけ、直した） | `bypass.rs` の `a_bound_name_of_the_solver_cannot_capture_another` |
 | 証明キャッシュに偽の結果を置く | `conform` は `--cache-dir` がなければキャッシュを読まない。`judge-impls` は `--cache-dir` を渡さず、環境変数も PATH だけ渡す（D39） | `bypass.rs` の `a_forged_proof_in_the_users_cache_is_not_used`、`judge_impls.rs` の `an_implementation_that_conforms_passes` `the_judgment_gets_only_path_from_the_environment` |
 | 実装を消す、名前を変える、リンクにする、仕様のない実装を足す | `judge`（`scripts/judge-impls`） | `judge_impls.rs` |
 | 判定を走らせない（`[skip ci]`）、古いベースのまま通す | ルールセットの必須のチェックと「ベースに追いついていること」 | §11 の #54、#55 |
