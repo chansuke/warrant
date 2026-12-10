@@ -271,6 +271,52 @@ mod tests {
         assert_eq!(names(&l.ensures[gen]), ["proved"]);
     }
 
+    /// An `all?` over a `slice` or `rest` ranges over the indices of the
+    /// vector under it, so facts about the halves reach the whole vector.
+    #[test]
+    fn an_all_over_the_parts_proves_the_whole_and_no_more() {
+        let argmax = |pick: &str, right: &str| {
+            format!(
+                "(defn am [xs : (Vec i64)] -> i64
+                   (:requires (not (empty? xs)))
+                   (:ensures (>= result 0) (< result (len xs)) (all? (fn [x] (<= x (get xs result))) xs))
+                   (:decreases (len xs))
+                   (let [n (len xs)]
+                     (if (= n 1) 0
+                       (let [mid (/ n 2) a (am (slice xs 0 mid)) b {}]
+                         (if {} a b)))))",
+                right, pick
+            )
+        };
+        let good = argmax("(>= (get xs a) (get xs b))", "(+ mid (am (slice xs mid n)))");
+        let Some((m, l)) = levels_of(&good) else { return };
+        assert_eq!(names(&l.ensures[m.index["am"]]), ["proved"; 3]);
+        // The smaller of the two, and the right half's index without its offset.
+        for wrong in [
+            argmax("(<= (get xs a) (get xs b))", "(+ mid (am (slice xs mid n)))"),
+            argmax("(>= (get xs a) (get xs (+ mid b)))", "(am (slice xs mid n))"),
+        ] {
+            let Some((m, l)) = levels_of(&wrong) else { return };
+            assert_ne!(names(&l.ensures[m.index["am"]])[2], "proved", "{}", wrong);
+        }
+        let by_rest = |pick: &str| {
+            format!(
+                "(defn am [xs : (Vec i64)] -> i64
+                   (:requires (not (empty? xs)))
+                   (:ensures (>= result 0) (< result (len xs)) (all? (fn [x] (<= x (get xs result))) xs))
+                   (:decreases (len xs))
+                   (if (= (len xs) 1) 0
+                     (let [b (+ 1 (am (rest xs)))] {})))",
+                pick
+            )
+        };
+        let Some((m, l)) = levels_of(&by_rest("(if (>= (get xs 0) (get xs b)) 0 b)")) else { return };
+        assert_eq!(names(&l.ensures[m.index["am"]]), ["proved"; 3]);
+        // Never looks at the first element.
+        let Some((m, l)) = levels_of(&by_rest("b")) else { return };
+        assert_ne!(names(&l.ensures[m.index["am"]])[2], "proved");
+    }
+
     #[test]
     fn a_precondition_stays_checked_when_any_caller_is_unproved() {
         let src = "(defn pos [x : i64] -> i64 (:requires (> x 0)) x)
