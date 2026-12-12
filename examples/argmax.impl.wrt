@@ -1,0 +1,13 @@
+(defn argmax [xs : (Vec i64)] -> i64
+  (:effects [])
+  (:requires (not (empty? xs)))
+  (:ensures (>= result 0) (< result (len xs))
+            (all? (fn [x] (<= x (get xs result))) xs))
+  (:decreases (len xs))
+  (let [n (len xs)]
+    (if (= n 1)
+      0
+      (let [mid (/ n 2)
+            left (argmax (slice xs 0 mid))
+            right (+ mid (argmax (slice xs mid n)))]
+        (if (>= (get xs left) (get xs right)) left right)))))
