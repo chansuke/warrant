@@ -1,18 +1,21 @@
 //! The SMT-LIB vocabulary Warrant values are encoded in (D13). Integers are
 //! mathematical `Int` with explicit range obligations. A vector is a datatype
-//! of an array and a length, one per element sort.
+//! of an array and a length, one per element sort. A record is a datatype of
+//! its fields.
 
+use crate::ast::Record;
 use crate::types::Ty;
 
 /// Datatype suffix for `(Vec elem)`: `VI` for i64, `VB` for Bool, `VS` for
-/// Str, and `V` before the element's own for a vector of vectors. Vectors of
-/// functions have no encoding.
+/// Str, and `V` before the element's own for a vector of vectors or records.
+/// Vectors of functions have no encoding.
 pub fn vec_sort(elem: &Ty) -> Option<String> {
     match elem {
         Ty::I64 => Some("VI".into()),
         Ty::Bool => Some("VB".into()),
         Ty::Str => Some("VS".into()),
         Ty::Vec(e) => Some(format!("V{}", vec_sort(e)?)),
+        Ty::Record(r) => Some(format!("V{}", record_sort(r))),
         Ty::Fn(..) | Ty::Var(_) => None,
     }
 }
@@ -24,8 +27,66 @@ pub fn sort(t: &Ty) -> Option<String> {
         Ty::Bool => Some("Bool".into()),
         Ty::Str => Some("String".into()),
         Ty::Vec(e) => vec_sort(e),
+        Ty::Record(r) => Some(record_sort(r)),
         Ty::Fn(..) | Ty::Var(_) => None,
     }
+}
+
+/// A part of a plain SMT symbol, distinct for distinct names. It holds no
+/// `/`, and `%` only before a hexadecimal number and a `.`.
+fn plain(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:x}.", c as u32));
+        }
+    }
+    out
+}
+
+/// The datatype of a record. `quote_sym` writes no `%` before a `.`, so no
+/// variable has a name made from this one.
+pub fn record_sort(r: &Record) -> String {
+    format!("R%.{}", plain(&r.name))
+}
+
+/// The selector of a field.
+pub fn field_sel(r: &Record, field: usize) -> String {
+    format!("get-{}/{}", record_sort(r), plain(&r.fields[field].0))
+}
+
+pub fn make_record(r: &Record, fields: &[String]) -> String {
+    format!("(mk-{} {})", record_sort(r), fields.join(" "))
+}
+
+/// The function that compares two values of type `t`: `=` only where it
+/// means the same as at run time, so not for a type that holds a vector.
+pub fn eq_fn(t: &Ty) -> Option<String> {
+    Some(match t {
+        Ty::I64 | Ty::Bool | Ty::Str => "=".into(),
+        Ty::Vec(e) => format!("eq-{}", vec_sort(e)?),
+        Ty::Record(r) => format!("eq-{}", record_sort(r)),
+        Ty::Fn(..) | Ty::Var(_) => return None,
+    })
+}
+
+/// The datatype and the equality of a record, whose field types come first.
+pub fn record_decl(r: &Record) -> Option<String> {
+    let s = record_sort(r);
+    let (mut sels, mut eqs) = (Vec::new(), Vec::new());
+    for (i, (_, t)) in r.fields.iter().enumerate() {
+        let (t, sel) = (Ty::from_type(t), field_sel(r, i));
+        sels.push(format!("({} {})", sel, sort(&t)?));
+        eqs.push(format!("({} ({sel} a) ({sel} b))", eq_fn(&t)?, sel = sel));
+    }
+    Some(format!(
+        "(declare-datatype {s} ((mk-{s} {})))\n(define-fun eq-{s} ((a {s}) (b {s})) Bool (and {}))\n",
+        sels.join(" "),
+        eqs.join(" "),
+        s = s
+    ))
 }
 
 /// Some value of a type that has a sort.
@@ -35,6 +96,10 @@ pub fn default_value(t: &Ty) -> Option<String> {
         Ty::Bool => "false".into(),
         Ty::Str => "\"\"".into(),
         Ty::Vec(e) => format!("(mk-{} {} 0)", vec_sort(e)?, default_array(e)?),
+        Ty::Record(r) => {
+            let fields: Option<Vec<String>> = r.fields.iter().map(|(_, t)| default_value(&Ty::from_type(t))).collect();
+            make_record(r, &fields?)
+        }
         Ty::Fn(..) | Ty::Var(_) => return None,
     })
 }
@@ -44,11 +109,11 @@ pub fn default_array(elem: &Ty) -> Option<String> {
     Some(format!("((as const (Array Int {})) {})", sort(elem)?, default_value(elem)?))
 }
 
-/// The datatype and the equality of a vector of vectors whose elements have
-/// the suffix `inner`. `PRELUDE` has those of the other vectors, in the same
+/// The datatype and the equality of a vector whose elements, vectors or
+/// records, have the suffix `inner`. `PRELUDE` has those of the other vectors, in the same
 /// form. Elements are compared with `eq-`, never with `=`: `=` also compares
 /// what an array holds outside the vector.
-pub fn nested_vec_decl(inner: &str) -> String {
+pub fn vec_decl(inner: &str) -> String {
     format!(
         "(declare-datatype V{e} ((mk-V{e} (arr-V{e} (Array Int {e})) (len-V{e} Int))))
 (define-fun eq-V{e} ((a V{e}) (b V{e})) Bool
@@ -178,6 +243,22 @@ mod tests {
         let syms: std::collections::BTreeSet<String> = names.iter().map(|n| quote_sym(n)).collect();
         assert_eq!(syms.len(), names.len());
         assert!(syms.iter().all(|s| !s[1..s.len() - 1].contains(['|', '\\'])));
+    }
+
+    #[test]
+    fn distinct_records_and_fields_have_distinct_plain_symbols() {
+        use crate::ast::Type;
+        let sels: Vec<String> = [("A", "x"), ("A", "X"), ("A%", "x"), ("A%25.", "x"), ("A/", "x"), ("A|\\é", "x-y"), ("I", "x")]
+            .iter()
+            .map(|(name, field)| {
+                let r = Record { name: name.to_string(), fields: vec![(field.to_string(), Type::I64)] };
+                field_sel(&r, 0)
+            })
+            .collect();
+        assert_eq!(sels.iter().collect::<std::collections::BTreeSet<_>>().len(), sels.len(), "{:?}", sels);
+        assert!(sels.iter().all(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || "-%./".contains(c))), "{:?}", sels);
+        // Even a variable that is written like a selector is another symbol.
+        assert!(sels.iter().all(|s| quote_sym(s) != format!("|{}|", s)));
     }
 
     #[test]

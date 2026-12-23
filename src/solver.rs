@@ -188,6 +188,14 @@ impl Z3 {
     }
 
     fn render(&self, s: &mut Session, term: &str, ty: &Ty) -> std::io::Result<String> {
+        if let Ty::Record(r) = ty {
+            let mut out = format!("({}", r.name);
+            for (i, (name, t)) in r.fields.iter().enumerate() {
+                let field = format!("({} {})", crate::smt::field_sel(r, i), term);
+                out += &format!(" :{} {}", name, self.render(s, &field, &Ty::from_type(t))?);
+            }
+            return Ok(out + ")");
+        }
         let Ty::Vec(elem) = ty else { return Ok(atom_value(&s.value(term)?)) };
         let suffix = crate::smt::vec_sort(elem).expect("only representable inputs are read back");
         let len: i64 = atom_value(&s.value(&format!("(len-{} {})", suffix, term))?).parse().unwrap_or(0);

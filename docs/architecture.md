@@ -28,12 +28,12 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 |---|---|
 | `src/sexp.rs` | 字句解析・構文解析（位置付きエラー、`SpanTree`）、`flat` / `pretty` 表示、`is_clause`。`parse_output` は warrant の出力を読む（プログラムの文法に小数を足したもの、D42） |
 | `src/wisp.rs` | Wisp 表示の印字と構文解析（可逆、`parse_spanned`） |
-| `src/ast.rs` | `lower`: defn と節の解析、名前解決、型注釈の解析。静的検査はすべてここの `Module` を読む |
+| `src/ast.rs` | `lower`: defn と節の解析、名前解決、型注釈の解析、record の宣言の解決（`Type::Record` が宣言そのものを持つ）。静的検査はすべてここの `Module` を読む |
 | `src/builtin.rs` | 組み込み関数の `enum Builtin` と名前の対応 |
 | `src/diag.rs` | 静的検査のエラー `Diag`（`:at` 付きの S式）と実行時のエラー `RtError` |
 | `src/types.rs` | 静的な型検査（関数内の単相推論、組み込みの多相は使う箇所ごとに実体化） |
 | `src/effects.rs` | 静的なエフェクト検査（呼び出しグラフの不動点、関数値の潜在エフェクト） |
-| `src/smt.rs` | SMT-LIB の語彙（前置き、ベクタのデータ型、`in64`、`tdiv`、`sorted-VI`、長さの上限） |
+| `src/smt.rs` | SMT-LIB の語彙（前置き、ベクタと record のデータ型と等価性、`in64`、`tdiv`、`sorted-VI`、長さの上限） |
 | `src/vc.rs` | 記号実行による VC 生成。1つの `Obligation` が1つの完結したスクリプト |
 | `src/solver.rs` | `trait Solver` と `Z3`（`z3 -in` のサブプロセス、`get-value` で反例を読む） |
 | `src/verify.rs` | VC を並列にソルバに渡し（キャッシュ経由）、`(smt ...)` の集計を作る。結果から節ごとのレベルを決める `levels` と、再帰する関数の停止を判定する `termination` |
@@ -43,7 +43,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `src/specdiff.rs` | 仕様差分ガード。節ごとの変更と判定（weakened / strengthened / refined / new）、精緻化の SMT 証明 |
 | `src/cache.rs` | VC 単位の証明キャッシュ（既定 `~/.cache/warrant/proofs`、キーはソルバの fingerprint とスクリプト） |
 | `src/ir.rs` | 実行用 IR。`Program::new` が `Module` をスロットの環境にコンパイルし、`Checks` が残す節だけを含める |
-| `src/value.rs` | IR のランタイムの値 `Value` とベクタ。共有バッファと範囲、参照が1つのときだけその場で書く `cons` / `concat` |
+| `src/value.rs` | IR のランタイムの値 `Value` とベクタ、record（`Data`）。共有バッファと範囲、参照が1つのときだけその場で書く `cons` / `concat` |
 | `src/rt.rs` | IR の評価器 `Interp`（契約、エフェクト、組み込み関数）。`run` / `bench` はこれを使う |
 | `src/profile.rs` | `Profiler` と `report`（S式出力） |
 | `src/main.rs` | CLI。大きいスタックのスレッドで実行し、終了コードを返す |
@@ -52,6 +52,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `tests/properties.rs` | ランダムな正規形の往復、フロントエンドが panic しないこと |
 | `tests/soundness.rs` | proved な関数が実行時に失敗しないことの差分テスト（z3 が必要） |
 | `tests/encoding.rs` | 文字列、ベクタ、量化子の SMT の符号化の差分テスト。実行時と違う結果が証明されないこと（z3 が必要） |
+| `tests/records.rs` | record の実行（値、エラー、コピーの回数）と、record を使うファイルへのコマンドのテスト（M4-2） |
 | `tests/runtime_diff.rs` | IR のランタイムの差分テスト。1スレッドと4スレッドの値、エラー、プロファイラのカウンタを、M1 のインタプリタが一致を確かめた期待値 `tests/runtime_diff.golden` と比べる（M2-7） |
 | `tests/agent_loop.rs` | `scripts/agent-loop` を、偽のエージェント、判定、ビルドで動かすテストと、`docs/agent-guide.md` の例の証明 |
 | `tests/judge_impls.rs` | 必須のチェック `judge` の `scripts/judge-impls` を、偽の `warrant` で動かすテスト |

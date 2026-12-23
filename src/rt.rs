@@ -6,12 +6,13 @@
 //! dynamically and transitively: `print` fails if any function on the call
 //! stack declares effects without `io`. Integer arithmetic is checked.
 
+use crate::ast::Record;
 use crate::builtin::Builtin;
 use crate::diag::{ErrorKind, RtError};
 use crate::ir::{Clause, Fn, Fork, Node, Program};
 use crate::profile::{ForkTimes, Profiler};
 use crate::sexp::{flat, quote_str};
-use crate::value::{Closure, Copied, Value, Vector};
+use crate::value::{Closure, Copied, Data, Value, Vector};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -85,6 +86,12 @@ impl Program {
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => quote_str(s),
             Value::Vec(xs) => format!("[{}]", xs.as_slice().iter().map(|x| self.show(x)).collect::<Vec<_>>().join(" ")),
+            Value::Record(d) => {
+                let fields = d.ty.fields.iter().zip(&d.fields);
+                let shown: String = fields.map(|((name, _), v)| format!(" :{} {}", name, self.show(v))).collect();
+                format!("({}{})", d.ty.name, shown)
+            }
+            Value::Getter(r, i) => format!("#<fn {}>", r.getter(*i)),
             Value::Closure(_) => "#<fn>".into(),
             Value::Func(i) => format!("#<fn {}>", self.fns[*i].name),
             Value::Builtin(b) => format!("#<builtin {}>", b.name()),
@@ -102,7 +109,8 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Bool(_) => "bool",
         Value::Str(_) => "str",
         Value::Vec(_) => "vec",
-        Value::Closure(_) | Value::Func(_) | Value::Builtin(_) => "fn",
+        Value::Record(_) => "record",
+        Value::Closure(_) | Value::Func(_) | Value::Builtin(_) | Value::Getter(..) => "fn",
     }
 }
 
@@ -112,6 +120,7 @@ fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Vec(x), Value::Vec(y)) => x.len() == y.len() && x.as_slice().iter().zip(y.as_slice()).all(|(p, q)| values_eq(p, q)),
+        (Value::Record(x), Value::Record(y)) => Arc::ptr_eq(&x.ty, &y.ty) && x.fields.iter().zip(&y.fields).all(|(p, q)| values_eq(p, q)),
         _ => false,
     }
 }
@@ -140,6 +149,16 @@ fn take_vec(v: &mut Value, op: &str) -> R<Vector> {
     match std::mem::replace(v, Value::Bool(false)) {
         Value::Vec(x) => Ok(x),
         o => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects vec, got {}", op, type_name(&o)))),
+    }
+}
+
+/// `v` as a record of type `r`. The type checker makes sure of it; a run
+/// without it finds out here.
+fn record(v: Value, r: &Arc<Record>, op: impl FnOnce() -> String) -> R<Arc<Data>> {
+    match v {
+        Value::Record(d) if Arc::ptr_eq(&d.ty, r) => Ok(d),
+        Value::Record(d) => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects {}, got {}", op(), r.name, d.ty.name))),
+        o => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects {}, got {}", op(), r.name, type_name(&o)))),
     }
 }
 
@@ -313,6 +332,24 @@ impl<'p> Interp<'p> {
                 let args = self.eval_all(args, frame)?;
                 self.apply(&f, args)
             }
+            Node::Make(r, values) => {
+                let fields = self.eval_all(values, frame)?;
+                Ok(Value::Record(Arc::new(Data { ty: r.clone(), fields })))
+            }
+            Node::With(r, base, new) => {
+                let base = self.eval(base, frame)?;
+                let mut vals = Vec::with_capacity(new.len());
+                for (i, e) in new {
+                    vals.push((*i, self.eval(e, frame)?));
+                }
+                let base = record(base, r, || format!("{}.with", r.name))?;
+                Ok(Value::Record(base.with(vals.into_iter())))
+            }
+            Node::Field(r, i, of) => {
+                let of = self.eval(of, frame)?;
+                Ok(record(of, r, || r.getter(*i))?.field(*i))
+            }
+            Node::Getter(r, i) => Ok(Value::Getter(r.clone(), *i)),
             Node::Fork(f) if self.forks_left == 0 => self.eval(&f.call, frame),
             Node::Fork(f) => match &f.call {
                 Node::CallGlobal(i, args) => {
@@ -426,6 +463,11 @@ impl<'p> Interp<'p> {
                 self.eval_seq(&c.code.body, &mut frame)
             }
             Value::Builtin(b) => self.builtin(*b, args),
+            Value::Getter(r, i) => {
+                arity(&r.getter(*i), &args, 1)?;
+                let of = args.into_iter().next().expect("one argument");
+                Ok(record(of, r, || r.getter(*i))?.field(*i))
+            }
             o => Err(RtError::new(ErrorKind::Type, format!("cannot call a value of type {}", type_name(o)))),
         }
     }

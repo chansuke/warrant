@@ -48,11 +48,14 @@ enum T {
     Bools,
     Strs,
     Rows,
+    /// The record `P` of `HELPERS`.
+    Rec,
+    Recs,
 }
 
 impl T {
-    const ELEMS: [T; 4] = [T::Int, T::Bool, T::Str, T::Ints];
-    const ALL: [T; 7] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs, T::Rows];
+    const ELEMS: [T; 5] = [T::Int, T::Bool, T::Str, T::Ints, T::Rec];
+    const ALL: [T; 9] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs, T::Rows, T::Rec, T::Recs];
 
     fn src(self) -> &'static str {
         match self {
@@ -63,6 +66,8 @@ impl T {
             T::Bools => "(Vec Bool)",
             T::Strs => "(Vec Str)",
             T::Rows => "(Vec (Vec i64))",
+            T::Rec => "P",
+            T::Recs => "(Vec P)",
         }
     }
     /// The type of a vector of these, for an element type in `ELEMS`.
@@ -72,7 +77,8 @@ impl T {
             T::Bool => T::Bools,
             T::Str => T::Strs,
             T::Ints => T::Rows,
-            T::Bools | T::Strs | T::Rows => panic!("no vector of {:?} here", self),
+            T::Rec => T::Recs,
+            T::Bools | T::Strs | T::Rows | T::Recs => panic!("no vector of {:?} here", self),
         }
     }
     /// The element type of a vector.
@@ -89,6 +95,8 @@ impl T {
             T::Bools => "[true]",
             T::Strs => "[\"\"]",
             T::Rows => "[[0]]",
+            T::Rec => "(P :n 0 :m 0 :v [] :s \"\" :q (Q :b true :v []))",
+            T::Recs => "[(P :n 0 :m 0 :v [] :s \"\" :q (Q :b true :v []))]",
         }
     }
 }
@@ -101,7 +109,11 @@ const STRS: &[&str] = &["", "a", "b", "\\u{61}", "\"", "\"\"", "\\", "\n", "é",
 const NAMES: &[&str] = &["x", "y", "v", "xs", "n"];
 
 /// Their contracts give facts about fresh constants, as any call does.
-const HELPERS: &str = "(defn same [v : (Vec i64)] -> (Vec i64) (:ensures (= result v)) v)
+/// `P` has two fields of one type, so that a wrong selector has a type too.
+const HELPERS: &str = "(record P [n : i64 m : i64 v : (Vec i64) s : Str q : Q])
+(record Q [b : Bool v : (Vec i64)])
+(defn same-recs [v : (Vec P)] -> (Vec P) (:ensures (= result v)) v)
+(defn same [v : (Vec i64)] -> (Vec i64) (:ensures (= result v)) v)
 (defn size [v : (Vec i64)] -> i64 (:ensures (= result (len v))) (len v))
 (defn pos [a : i64] -> i64 (:requires (> a 0)) (:ensures (= result a)) a)
 (defn same-rows [v : (Vec (Vec i64))] -> (Vec (Vec i64)) (:ensures (= result v)) v)
@@ -118,12 +130,47 @@ impl Gen {
             T::Int => self.r.int(4).to_string(),
             T::Bool => self.r.one_in(2).to_string(),
             T::Str => quote_str(self.r.pick(STRS)),
+            T::Rec => self.rec(|g, t| g.lit(t)),
             _ => {
                 let elem = t.elem().expect("only vectors are left");
                 let items: Vec<String> = (0..self.r.below(4)).map(|_| self.lit(elem)).collect();
                 format!("[{}]", items.join(" "))
             }
         }
+    }
+
+    /// A `P` with fields from `of`.
+    fn rec(&mut self, mut of: impl FnMut(&mut Self, T) -> String) -> String {
+        let (n, m, v, s) = (of(self, T::Int), of(self, T::Int), of(self, T::Ints), of(self, T::Str));
+        format!("(P :n {} :m {} :v {} :s {} :q (Q :b {} :v {}))", n, m, v, s, of(self, T::Bool), of(self, T::Ints))
+    }
+
+    /// `(P.with P FIELD VALUE ...)`
+    fn with_fields(&mut self, d: u32) -> String {
+        let mut out = format!("(P.with {}", self.expr(T::Rec, d));
+        let first = self.r.below(5);
+        for (i, (field, t)) in [("n", T::Int), ("m", T::Int), ("v", T::Ints), ("s", T::Str)].into_iter().enumerate() {
+            if i == first || self.r.one_in(4) {
+                out += &format!(" :{} {}", field, self.expr(t, d));
+            }
+        }
+        if first == 4 {
+            out += &format!(" :q (Q.with (P.q {}) :v {})", self.expr(T::Rec, d), self.expr(T::Ints, d));
+        }
+        out + ")"
+    }
+
+    /// Reads a field of type `t`, if `P` has one.
+    fn field(&mut self, t: T, d: u32) -> Option<String> {
+        let getter = match t {
+            T::Int => self.r.pick(&["(P.n ", "(P.m "]),
+            T::Bool => "(Q.b (P.q ",
+            T::Str => "(P.s ",
+            T::Ints => self.r.pick(&["(P.v ", "(Q.v (P.q "]),
+            _ => return None,
+        };
+        let close = &"))"[..getter.matches('(').count()];
+        Some(format!("{}{}{}", getter, self.expr(T::Rec, d), close))
     }
 
     fn leaf(&mut self, t: T) -> String {
@@ -183,9 +230,13 @@ impl Gen {
                 let (name, body) = self.with(of, |g, _| g.expr(t, d));
                 format!("(let [{} {}] {})", name, v, body)
             }
+            2 if self.r.one_in(2) && t.elem() != Some(T::Rec) => self.field(t, d).unwrap_or_else(|| self.leaf(t)),
             _ => match t {
                 T::Ints if self.r.one_in(5) => self.get(t, d),
-                T::Ints | T::Bools | T::Strs | T::Rows => self.vector(t, d),
+                T::Rec if self.r.one_in(4) => self.get(t, d),
+                T::Rec if self.r.one_in(2) => self.with_fields(d),
+                T::Rec => self.rec(|g, t| g.expr(t, d.min(1))),
+                T::Ints | T::Bools | T::Strs | T::Rows | T::Recs => self.vector(t, d),
                 _ if self.r.one_in(3) => self.get(t, d),
                 T::Int => self.int(d),
                 T::Bool => self.bool(d),
@@ -259,6 +310,7 @@ impl Gen {
                 let guard = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (len {v})))", lo = lo, hi = hi, v = v);
                 (guard, format!("(slice {} {} {})", v, lo, hi), v.to_string())
             }),
+            6 if t == T::Ints && self.r.one_in(3) => format!("(map {} {})", self.r.pick(&["P.n", "P.m"]), self.expr(T::Recs, d)),
             6 => {
                 let from = self.r.ty(&T::ELEMS);
                 format!("(map {} {})", self.lambda(from, elem, d), self.expr(from.vec(), d))
@@ -267,6 +319,7 @@ impl Gen {
             _ if t == T::Ints && self.r.one_in(2) => format!("(range {})", self.r.below(5)),
             _ if t == T::Ints => format!("(same {})", self.expr(t, d)),
             _ if t == T::Rows => format!("(same-rows {})", self.expr(t, d)),
+            _ if t == T::Recs => format!("(same-recs {})", self.expr(t, d)),
             _ => self.leaf(t),
         }
     }
@@ -332,7 +385,8 @@ fn on_all_cores<I: Send, O: Send>(items: Vec<I>, f: impl Fn(I) -> O + Sync) -> V
     out.into_iter().map(|r| r.expect("a worker took every item")).collect()
 }
 
-const PARAMS: [(&str, T); 6] = [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs), ("rows", T::Rows)];
+const PARAMS: [(&str, T); 8] =
+    [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs), ("rows", T::Rows), ("p", T::Rec), ("ps", T::Recs)];
 
 struct Case {
     ret: T,
@@ -375,20 +429,36 @@ fn case(seed: u64) -> Case {
     Case { ret, body, args, pins }
 }
 
-/// The vector `v`, as source text, with element number `n` changed.
+/// The vector or record `v`, as source text, with element or field number
+/// `n` changed.
 fn near_miss(v: &str, n: u64) -> Option<String> {
     let (mut forms, _) = parse_all_spanned(v).unwrap();
-    let Some(Sexp::Vector(items)) = forms.first_mut() else { return None };
-    let at = n.checked_rem(items.len() as u64)? as usize;
-    match &mut items[at] {
+    match forms.first_mut()? {
+        Sexp::Vector(items) => {
+            let at = n.checked_rem(items.len() as u64)? as usize;
+            change(&mut items[at], n / 7);
+        }
+        record @ Sexp::List(_) => change(record, n),
+        _ => return None,
+    }
+    Some(flat(&forms[0]))
+}
+
+/// Makes `v` another value of its type.
+fn change(v: &mut Sexp, n: u64) {
+    match v {
         Sexp::Int(n) => *n ^= 1,
         Sexp::Bool(b) => *b = !*b,
         Sexp::Str(s) => s.push('a'),
         Sexp::Vector(row) if row.is_empty() => row.push(Sexp::Int(0)),
         Sexp::Vector(row) => drop(row.pop()),
+        // `(P :n 1 ...)`: the name, then a keyword and a value for each field.
+        Sexp::List(record) => {
+            let fields = (record.len() as u64 - 1) / 2;
+            change(&mut record[2 + 2 * (n % fields) as usize], n / fields);
+        }
         other => panic!("no such element: {:?}", other),
     }
-    Some(flat(&forms[0]))
 }
 
 impl Case {
@@ -500,8 +570,10 @@ fn proved_claims_about_parts_of_a_vector_hold_at_run_time() {
     let Some(z3) = Z3::find_for_test(500) else { return };
     let results = on_all_cores((1..=400u64).collect(), |seed| {
         let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let of = if seed % 4 == 0 { T::Rows } else { T::Ints };
-        let of_each = if of == T::Rows {
+        let of = [T::Rows, T::Recs, T::Ints, T::Ints][seed as usize % 4];
+        let of_each = if of == T::Recs {
+            r.pick(&["(< (P.n x) c)", "(= x (get xs 0))", "(<= (P.n x) (P.m x))"])
+        } else if of == T::Rows {
             r.pick(&["(< (len x) c)", "(= x (get xs 0))", "(all? (fn [y] (<= y c)) x)"])
         } else {
             r.pick(&["(< x c)", "(>= x c)", "(= (mod x 2) 0)", "(<= x (get xs 0))", "(or (< x c) (= x (get xs 1)))"])
@@ -514,14 +586,19 @@ fn proved_claims_about_parts_of_a_vector_hold_at_run_time() {
             (given, claim(&part(&mut r)))
         };
         let given = format!("(>= (len xs) 4) {}", given.join(" "));
-        let src = format!("(defn f [xs : {} c : i64] -> Bool\n  (:requires {})\n  (:ensures result)\n  {})\n", of.src(), given, wanted);
+        let head = format!("{}(defn f [xs : {} c : i64] -> Bool\n", HELPERS, of.src());
+        let src = format!("{}  (:requires {})\n  (:ensures result)\n  {})\n", head, given, wanted);
         if !all_proved(&src, &z3) {
             return None;
         }
         // Few values, so that the claims often hold.
         let mut met = 0;
         for _ in 0..60 {
-            let mut item = || if of == T::Rows { r.pick(&["[]", "[0]", "[1]", "[0 1]"]).to_string() } else { r.int(1).to_string() };
+            let mut item = || match of {
+                T::Rows => r.pick(&["[]", "[0]", "[1]", "[0 1]"]).to_string(),
+                T::Recs => T::Rec.sample().replace(":n 0", &format!(":n {}", r.int(1))),
+                _ => r.int(1).to_string(),
+            };
             let n = 4 + seed as usize % 4;
             let xs: Vec<String> = (0..n).map(|_| item()).collect();
             let input = format!("xs [{}] c {}", xs.join(" "), r.int(2));

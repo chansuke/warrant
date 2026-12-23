@@ -113,6 +113,12 @@ const SOUP: &[&str] = &[
     "sorted?",
     "print",
     "true",
+    "R",
+    "R.a",
+    "R.with",
+    "(R :a 1)",
+    ":a",
+    "record",
 ];
 
 fn soup(r: &mut Rng) -> String {
@@ -146,7 +152,12 @@ fn the_front_end_never_panics_on_token_soup() {
 fn the_front_end_never_panics_on_well_formed_defns() {
     let mut r = Rng(0xdead_beef_cafe_f00d);
     for _ in 0..20000 {
-        let src = format!("(defn {} [{}] -> {} {})", r.pick(&["f", "main"]), soup(&mut r), r.pick(SOUP), soup(&mut r));
+        let decl = match r.below(3) {
+            0 => format!("(record R [{}])", soup(&mut r)),
+            1 => "(record R [a : i64])".into(),
+            _ => String::new(),
+        };
+        let src = format!("{} (defn {} [{}] -> {} {})", decl, r.pick(&["f", "main"]), soup(&mut r), r.pick(SOUP), soup(&mut r));
         if std::panic::catch_unwind(|| front_end(&src, false)).is_err() {
             panic!("front end panicked on:\n{}", src);
         }

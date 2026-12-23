@@ -6,7 +6,7 @@
 //! These checks find defects of the spec itself, which a human fixes, so
 //! each one is a `spec` error (exit 2), not a failure of a program.
 
-use crate::ast::{Expr, ExprKind, FnDecl, Module, Type};
+use crate::ast::{Expr, ExprKind, FnDecl, Module};
 use crate::diag::{Diag, ErrorKind};
 use crate::sexp::Pos;
 use crate::verify::{Status, VcResult};
@@ -54,7 +54,7 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         if let (true, Some(c)) = (d.is_obligation(), &d.spec.decreases) {
             out.push(spec_error(c.expr.at, format!("{} may not have :decreases; the implementation chooses its measure", d.name)));
         }
-        if d.is_obligation() && has_fn(&d.ret) {
+        if d.is_obligation() && d.ret.has_fn() {
             for at in d.spec.ensures.iter().flat_map(|c| results(&c.expr)) {
                 let msg = format!(
                     "the result of {} holds functions the implementation writes, so a contract may not use it; contracts may use builtins and fixed code only",
@@ -92,14 +92,6 @@ pub fn structure(m: &Module) -> Vec<Diag> {
         }
     }
     out
-}
-
-fn has_fn(t: &Type) -> bool {
-    match t {
-        Type::Fn(..) => true,
-        Type::Vec(e) => has_fn(e),
-        Type::I64 | Type::Bool | Type::Str => false,
-    }
 }
 
 /// Where `e` uses the result, or a local that hides it.

@@ -14,9 +14,10 @@ for the median of 10 runs, on all cores, of a machine where a fixed
 calibration program takes a known time. On a slower machine the limit grows
 with the calibration's time, and the output shows it as `:limit-ms`.
 
-Your file holds only `defn` forms: each obligation, and any helpers you
-want. Do not define a name the spec gives a body, such as `main`, or the
-name of a builtin or special form. You may call the fixed code.
+Your file holds only `defn` and `record` forms: each obligation, and any
+helpers and record types you want. Do not define a name the spec gives a
+body, such as `main`, a type the spec declares, or the name of a builtin or
+special form. You may call the fixed code and use the types of the spec.
 
 ## The language
 
@@ -29,8 +30,8 @@ name of a builtin or special form. You may call the fixed code.
   BODY ...)
 ```
 
-- Comments start with `;`. Types are `i64`, `Bool`, `Str`, `(Vec T)` and
-  `(Fn [T ...] R)`. Every parameter and the return type need one.
+- Comments start with `;`. Types are `i64`, `Bool`, `Str`, `(Vec T)`,
+  `(Fn [T ...] R)` and records. Every parameter and the return type need one.
 - Special forms: `(if C A B)` with both branches, `(let [x E y F] BODY)`,
   `(fn [x] BODY)`, `(do E ...)`, `(and ...)`, `(or ...)`.
 - `+ - * / mod` work on `i64`. Overflow and division by zero are errors.
@@ -42,6 +43,12 @@ name of a builtin or special form. You may call the fixed code.
 - `(map f v)`, `(fold f init v)`, `(filter f v)`, `(all? f v)`.
 - `(sorted? v)`: ascending, equal neighbors allowed. `(perm? v w)`: the same
   elements, each as often, in any order.
+- `(record Order [id : i64 tags : (Vec Str)])` at the top level declares a
+  type. A field cannot hold a function, and a record cannot contain itself.
+  `(Order :id 1 :tags [])` makes a value, with every field in the order of
+  the declaration. `(Order.id o)` reads a field, and `Order.id` is a function
+  you can pass to `map`. `(Order.with o :id 2)` is a copy with some fields
+  replaced, also in that order. `=` compares all fields.
 - There are no loops; use recursion. Calls nested deeper than 200,000 are an
   error, and a plain tail call nests too. One form does not nest: a function
   whose last step is `(cons x (f ...))`, where `f` is the function itself,
@@ -101,6 +108,19 @@ the first clause, `twice` could not be proved:
 A bound on an argument in `:requires` is often what rules out overflow.
 Facts about `fold` and `filter` are limited: recursion with a contract often
 proves more.
+
+A vector grows in place only when nothing else holds it. `(Order.with o :tags
+(cons t (Order.tags o)))` copies all tags, because `o` still holds them. Read
+the fields first, each once, and make a new record:
+
+```lisp
+(record Order [id : i64 tags : (Vec Str)])
+
+(defn tag [o : Order t : Str] -> Order
+  (:effects [])
+  (:ensures (= (Order.id result) (Order.id o)) (= (Order.tags result) (cons t (Order.tags o))))
+  (let [id (Order.id o) tags (Order.tags o)] (Order :id id :tags (cons t tags))))
+```
 
 ## Reading the judgment
 
