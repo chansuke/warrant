@@ -105,6 +105,14 @@ fn defined_name(form: &Sexp) -> Option<&str> {
 pub fn join(spec: &Source<'_>, imp: &Source<'_>) -> Result<Module, Diag> {
     let mut forms = imp.forms.to_vec();
     let mut spans = imp.spans.to_vec();
+    // The types of the spec are what a human approved, like its fixed code.
+    for (form, sp) in imp.forms.iter().zip(imp.spans) {
+        if let Some(name) = defined_name(form) {
+            if spec.forms.iter().any(|s| ast::is_type_form(s) && defined_name(s) == Some(name)) {
+                return Err(Diag::new(ErrorKind::Type, sp.at, format!("the spec defines the type {}; give yours another name", name)));
+            }
+        }
+    }
     for (form, sp) in spec.forms.iter().zip(spec.spans) {
         if !imp.forms.iter().any(|f| defined_name(f) == defined_name(form)) {
             forms.push(form.clone());
@@ -269,12 +277,14 @@ impl Judged {
         let mut forms = imp.forms.to_vec();
         let mut spans = imp.spans.to_vec();
         let mut probes = HashMap::new();
-        for ((form, sp), d) in spec_source.forms.iter().zip(spec_source.spans).zip(&spec.fns) {
-            let (form, sp) = if d.is_obligation() {
-                probes.insert(probe_name(&d.name), d.clone());
-                probe(form, sp, d)
-            } else {
-                (form.clone(), in_spec(sp))
+        for (form, sp) in spec_source.forms.iter().zip(spec_source.spans) {
+            let obligation = spec.fns.iter().find(|d| d.is_obligation() && d.source == *form);
+            let (form, sp) = match obligation {
+                Some(d) => {
+                    probes.insert(probe_name(&d.name), d.clone());
+                    probe(form, sp, d)
+                }
+                None => (form.clone(), in_spec(sp)),
             };
             forms.push(form);
             spans.push(sp);
@@ -297,9 +307,12 @@ impl Judged {
                 stack.extend(named(&all.fns[f]));
             }
         }
-        let keep = |f: &usize| reached[*f];
-        let forms: Vec<Sexp> = (0..forms.len()).filter(keep).map(|f| forms[f].clone()).collect();
-        let spans: Vec<SpanTree> = (0..spans.len()).filter(keep).map(|f| spans[f].clone()).collect();
+        // Every type stays: a declaration does nothing by itself.
+        let mut reached = reached.into_iter();
+        let keep: Vec<bool> = forms.iter().map(|f| ast::is_type_form(f) || reached.next().expect("one function per defn")).collect();
+        let kept = |i: &usize| keep[*i];
+        let forms: Vec<Sexp> = (0..forms.len()).filter(kept).map(|i| forms[i].clone()).collect();
+        let spans: Vec<SpanTree> = (0..spans.len()).filter(kept).map(|i| spans[i].clone()).collect();
         let module = lower(&forms, &spans, &probes).map_err(one)?;
         let info = crate::types::check(&module).map_err(|es| es.iter().map(Issue::of_diag).collect::<Vec<_>>())?;
         Ok(Judged { module, info, probes })

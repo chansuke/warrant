@@ -212,6 +212,8 @@ impl Walker<'_> {
                 },
                 _ => unknown(e.at, "fn"),
             },
+            // A record holds no functions, and reading a field performs nothing.
+            ExprKind::Make(..) | ExprKind::With(..) | ExprKind::Getter(..) => Fx::new(),
             ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::VecLit(_) | ExprKind::And(_) | ExprKind::Or(_) => Fx::new(),
         }
     }
@@ -226,9 +228,16 @@ impl Walker<'_> {
             | ExprKind::Local(_)
             | ExprKind::Global(_)
             | ExprKind::Builtin(_)
+            | ExprKind::Getter(..)
             | ExprKind::Lambda(..) => {}
-            ExprKind::VecLit(es) | ExprKind::Do(es) | ExprKind::And(es) | ExprKind::Or(es) => {
+            ExprKind::VecLit(es) | ExprKind::Do(es) | ExprKind::And(es) | ExprKind::Or(es) | ExprKind::Make(_, es) => {
                 for x in es {
+                    union(&mut fx, self.eval(x));
+                }
+            }
+            ExprKind::With(_, base, new) => {
+                union(&mut fx, self.eval(base));
+                for (_, x) in new {
                     union(&mut fx, self.eval(x));
                 }
             }
@@ -352,6 +361,15 @@ mod tests {
         let (_, _, errs) = run(pure_param);
         assert_eq!(errs.len(), 1, "{:?}", errs);
         assert!(errs[0].msg.contains("argument `g` of apply is a function that performs io"), "{}", errs[0].msg);
+    }
+
+    #[test]
+    fn effects_in_the_fields_of_a_record_count() {
+        let decl = "(record P [x : i64 b : Bool])";
+        for body in ["(P :x 1 :b (print 1))", "(P.with p :b (print 1))", "(P.with (do (print 1) p) :x 1)"] {
+            assert_eq!(inferred(&format!("{} (defn f [p : P] -> P {})", decl, body), "f"), "[io]", "{}", body);
+        }
+        assert_eq!(inferred(&format!("{} (defn f [ps : (Vec P)] -> (Vec i64) (map P.x ps))", decl), "f"), "[]");
     }
 
     #[test]

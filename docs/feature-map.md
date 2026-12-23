@@ -8,6 +8,7 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Canonical syntax | every command reads `.wrt` | `sexp.rs` | `tests/properties.rs`, `sexp.rs` |
 | Wisp view | `fmt`, reading `.wisp` | `wisp.rs` | `tests/m0.rs`, `tests/properties.rs` |
 | Lowering and name resolution | `check`, `run`, `bench` (builtin names are reserved, D41) | `ast.rs` | `ast.rs`, `tests/cli.rs` |
+| Records | `(record Name [field : T ...])` in every command (D53, D54) | `ast.rs` (`Record`), `types.rs`, `smt.rs` (`record_decl`), `vc.rs`, `value.rs` (`Data`) | `tests/records.rs`, `tests/encoding.rs`, `tests/bypass.rs`, `vc.rs` |
 | Type checking | `check`, `run`, `bench` (`--no-typecheck` skips) | `types.rs` | `types.rs`, `tests/cli.rs` |
 | Effect checking | `check`, `run`, `bench` | `effects.rs`, and at run time `rt.rs` | `effects.rs`, `tests/m0.rs` |
 | Contract proofs | `check` | `vc.rs`, `smt.rs`, `solver.rs`, `verify.rs` | `vc.rs`, `tests/soundness.rs`, `tests/encoding.rs` |

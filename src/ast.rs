@@ -6,6 +6,7 @@ use crate::builtin::Builtin;
 use crate::diag::{Diag, ErrorKind};
 use crate::sexp::{flat, Pos, Sexp, SpanTree};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub type EffectSet = BTreeSet<String>;
 pub type ExprId = usize;
@@ -19,6 +20,28 @@ pub enum Type {
     Vec(Box<Type>),
     /// Parameter types, return type, and the effects a call performs.
     Fn(Vec<Type>, Box<Type>, EffectSet),
+    Record(Arc<Record>),
+}
+
+/// A record type (D53). A type holds the declaration itself, so a pass can
+/// read the fields without the module. A record never contains itself, so
+/// this ends. Names are unique in a module, and so is the `Arc` of each.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    pub name: String,
+    /// In the order of the declaration. Never empty, and never functions.
+    pub fields: Vec<(String, Type)>,
+}
+
+impl Record {
+    fn field(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|(n, _)| n == name)
+    }
+
+    /// `Order.qty`, the name of the function that reads a field.
+    pub fn getter(&self, field: usize) -> String {
+        format!("{}.{}", self.name, self.fields[field].0)
+    }
 }
 
 impl Type {
@@ -33,6 +56,16 @@ impl Type {
                 let effs = if effs.is_empty() { String::new() } else { format!(" :effects {}", effects_sexp(effs)) };
                 format!("(Fn [{}] {}{})", ps.join(" "), r.to_sexp(), effs)
             }
+            Type::Record(r) => r.name.clone(),
+        }
+    }
+
+    /// Whether a value of this type holds functions.
+    pub fn has_fn(&self) -> bool {
+        match self {
+            Type::Fn(..) => true,
+            Type::Vec(t) => t.has_fn(),
+            Type::I64 | Type::Bool | Type::Str | Type::Record(_) => false,
         }
     }
 }
@@ -51,14 +84,19 @@ pub struct Expr {
 impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::VecLit(v) | ExprKind::Do(v) | ExprKind::And(v) | ExprKind::Or(v) => v.iter().collect(),
+            ExprKind::VecLit(v) | ExprKind::Do(v) | ExprKind::And(v) | ExprKind::Or(v) | ExprKind::Make(_, v) => v.iter().collect(),
             ExprKind::If(c, t, f) => vec![c, t, f],
             ExprKind::Let(bs, body) => bs.iter().map(|(_, e)| e).chain(body).collect(),
             ExprKind::Lambda(_, body) => body.iter().collect(),
             ExprKind::Call(f, args) => std::iter::once(&**f).chain(args).collect(),
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Global(_) | ExprKind::Builtin(_) => {
-                Vec::new()
-            }
+            ExprKind::With(_, base, new) => std::iter::once(&**base).chain(new.iter().map(|(_, e)| e)).collect(),
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::Builtin(_)
+            | ExprKind::Getter(..) => Vec::new(),
         }
     }
 
@@ -66,13 +104,16 @@ impl Expr {
     pub fn for_each_global(&mut self, f: &mut impl FnMut(&mut FnIdx)) {
         match &mut self.kind {
             ExprKind::Global(g) => f(g),
-            ExprKind::VecLit(v) | ExprKind::Do(v) | ExprKind::And(v) | ExprKind::Or(v) | ExprKind::Lambda(_, v) => {
+            ExprKind::VecLit(v) | ExprKind::Do(v) | ExprKind::And(v) | ExprKind::Or(v) | ExprKind::Lambda(_, v) | ExprKind::Make(_, v) => {
                 v.iter_mut().for_each(|e| e.for_each_global(f));
             }
             ExprKind::If(c, t, e) => [c, t, e].into_iter().for_each(|e| e.for_each_global(f)),
             ExprKind::Let(bs, body) => bs.iter_mut().map(|(_, e)| e).chain(body).for_each(|e| e.for_each_global(f)),
             ExprKind::Call(g, args) => std::iter::once(&mut **g).chain(args).for_each(|e| e.for_each_global(f)),
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Builtin(_) => {}
+            ExprKind::With(_, base, new) => {
+                std::iter::once(&mut **base).chain(new.iter_mut().map(|(_, e)| e)).for_each(|e| e.for_each_global(f));
+            }
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Builtin(_) | ExprKind::Getter(..) => {}
         }
     }
 }
@@ -93,6 +134,13 @@ pub enum ExprKind {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Call(Box<Expr>, Vec<Expr>),
+    /// `(Order :id E :qty E)`: a value for every field, in order (D54).
+    Make(Arc<Record>, Vec<Expr>),
+    /// `(Order.with E :qty E)`: a copy with some fields replaced, each once
+    /// and in order.
+    With(Arc<Record>, Box<Expr>, Vec<(usize, Expr)>),
+    /// `Order.qty`, the function that reads a field.
+    Getter(Arc<Record>, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -146,7 +194,17 @@ pub struct FnDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct TypeDecl {
+    pub record: Arc<Record>,
+    pub at: Pos,
+    /// The whole canonical `(record ...)` form.
+    pub source: Sexp,
+}
+
+#[derive(Clone, Debug)]
 pub struct Module {
+    /// Source order, like `fns`.
+    pub types: Vec<TypeDecl>,
     /// Source order.
     pub fns: Vec<FnDecl>,
     pub index: HashMap<String, FnIdx>,
@@ -298,31 +356,159 @@ pub fn lower_spec(forms: &[Sexp], spans: &[SpanTree]) -> R<Module> {
     lower_with(forms, spans, true)
 }
 
+/// Whether a top-level form declares a type rather than a function.
+pub fn is_type_form(form: &Sexp) -> bool {
+    matches!(form, Sexp::List(items) if items.first().and_then(sym) == Some("record"))
+}
+
 fn lower_with(forms: &[Sexp], spans: &[SpanTree], obligations: bool) -> R<Module> {
+    let types = type_decls(forms, spans)?;
+    let records: Records = types.iter().map(|t| (t.record.name.clone(), t.record.clone())).collect();
+    let defns = || forms.iter().zip(spans).filter(|(f, _)| !is_type_form(f));
     let mut index = HashMap::new();
-    for (f, sp) in forms.iter().zip(spans) {
-        let Sexp::List(items) = f else { return Err(syntax(sp.at, format!("top-level form must be (defn ...), got `{}`", flat(f)))) };
+    for (f, sp) in defns() {
+        let bad = || syntax(sp.at, format!("top-level form must be (defn ...) or (record ...), got `{}`", flat(f)));
+        let Sexp::List(items) = f else { return Err(bad()) };
         if items.first().and_then(sym) != Some("defn") {
-            return Err(syntax(sp.at, format!("top-level form must be (defn ...), got `{}`", flat(f))));
+            return Err(bad());
         }
         let Some(Sexp::Sym(name)) = items.get(1) else { return Err(syntax(sp.at, "defn needs a name")) };
         if Builtin::from_name(name).is_some() || SPECIAL_FORMS.contains(&name.as_str()) {
             return Err(Diag::new(ErrorKind::Load, sp.kids[1].at, format!("{} is a builtin name; give the function another name", name)));
         }
+        if !matches!(resolve_type_name(&records, name), TypeName::None) {
+            return Err(Diag::new(ErrorKind::Load, sp.kids[1].at, format!("duplicate definition of {}, which a record defines", name)));
+        }
         if index.insert(name.clone(), index.len()).is_some() {
             return Err(Diag::new(ErrorKind::Load, sp.kids[1].at, format!("duplicate definition of {}", name)));
         }
     }
-    let mut lw = Lowerer { globals: &index, next_id: 0, scope: Vec::new(), obligations };
-    let mut fns = Vec::with_capacity(forms.len());
-    for (f, sp) in forms.iter().zip(spans) {
+    let mut lw = Lowerer { records: &records, globals: &index, next_id: 0, scope: Vec::new(), obligations };
+    let mut fns = Vec::with_capacity(index.len());
+    for (f, sp) in defns() {
         fns.push(lw.defn(f, sp)?);
     }
     let n_exprs = lw.next_id;
-    Ok(Module { fns, index, n_exprs })
+    Ok(Module { types, fns, index, n_exprs })
+}
+
+type Records = HashMap<String, Arc<Record>>;
+
+/// What a name that a type declaration introduces stands for.
+enum TypeName<'r> {
+    None,
+    /// `Order`
+    Make(&'r Arc<Record>),
+    /// `Order.with`
+    With(&'r Arc<Record>),
+    /// `Order.qty`
+    Getter(&'r Arc<Record>, usize),
+}
+
+fn resolve_type_name<'r>(records: &'r Records, name: &str) -> TypeName<'r> {
+    // Neither a type nor a field has a `.` in its name.
+    let Some((ty, member)) = name.split_once('.') else { return records.get(name).map_or(TypeName::None, TypeName::Make) };
+    match records.get(ty) {
+        Some(r) if member == "with" => TypeName::With(r),
+        Some(r) => r.field(member).map_or(TypeName::None, |i| TypeName::Getter(r, i)),
+        None => TypeName::None,
+    }
+}
+
+/// The type declarations among `forms`, in source order. They may refer to
+/// one another in any order, but not in a cycle (D53).
+fn type_decls(forms: &[Sexp], spans: &[SpanTree]) -> R<Vec<TypeDecl>> {
+    let mut decls = Declarations { forms: HashMap::new(), done: HashMap::new(), open: Vec::new() };
+    let mut names = Vec::new();
+    for (f, sp) in forms.iter().zip(spans).filter(|(f, _)| is_type_form(f)) {
+        let Sexp::List(items) = f else { unreachable!("is_type_form accepts only lists") };
+        let (Some(Sexp::Sym(name)), Some(Sexp::Vector(fields)), 3) = (items.get(1), items.get(2), items.len()) else {
+            return Err(syntax(sp.at, "write a record as (record Name [field : T ...])"));
+        };
+        let at = sp.kids[1].at;
+        if !name.starts_with(char::is_uppercase) || name.contains('.') || ["Bool", "Str", "Vec", "Fn"].contains(&name.as_str()) {
+            return Err(Diag::new(
+                ErrorKind::Load,
+                at,
+                format!("{} cannot name a type; use a new name that starts with a capital letter and has no `.`", name),
+            ));
+        }
+        if decls.forms.insert(name, (fields, &sp.kids[2])).is_some() {
+            return Err(Diag::new(ErrorKind::Load, at, format!("duplicate definition of {}", name)));
+        }
+        names.push((name, sp.at, f));
+    }
+    for (name, at, _) in &names {
+        decls.declare(name, *at)?;
+    }
+    Ok(names.into_iter().map(|(name, at, f)| TypeDecl { record: decls.done[name].clone(), at, source: f.clone() }).collect())
+}
+
+struct Declarations<'f> {
+    forms: HashMap<&'f str, (&'f [Sexp], &'f SpanTree)>,
+    done: Records,
+    /// The declarations being read, outermost first.
+    open: Vec<&'f str>,
+}
+
+impl<'f> Declarations<'f> {
+    fn declare(&mut self, name: &'f str, at: Pos) -> R<()> {
+        if self.done.contains_key(name) {
+            return Ok(());
+        }
+        if let Some(start) = self.open.iter().position(|n| *n == name) {
+            let path = [&self.open[start..], &[name]].concat().join(" ");
+            return Err(Diag::new(ErrorKind::Load, at, format!("the type {} contains itself via ({})", name, path)));
+        }
+        let (items, sp) = self.forms[name];
+        self.open.push(name);
+        self.declare_named(items, &sp.kids)?;
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        for p in params(items, sp, &self.done)? {
+            let Some(ty) = p.ty else {
+                return Err(Diag::new(ErrorKind::Type, p.at, format!("field `{}` of {} needs a type: `{} : T`", p.name, name, p.name)));
+            };
+            if ty.has_fn() {
+                return Err(Diag::new(ErrorKind::Type, p.at, format!("field `{}` of {} cannot hold a function", p.name, name)));
+            }
+            if p.name.contains('.') || p.name == "with" {
+                return Err(Diag::new(ErrorKind::Load, p.at, format!("`{}` cannot name a field: {}.{} is taken", p.name, name, p.name)));
+            }
+            if fields.iter().any(|(n, _)| *n == p.name) {
+                return Err(Diag::new(ErrorKind::Load, p.at, format!("{} has two fields named `{}`", name, p.name)));
+            }
+            fields.push((p.name, ty));
+        }
+        if fields.is_empty() {
+            return Err(syntax(sp.at, format!("the record {} needs a field", name)));
+        }
+        self.open.pop();
+        self.done.insert(name.to_string(), Arc::new(Record { name: name.to_string(), fields }));
+        Ok(())
+    }
+
+    /// Declares the types that the types of some fields name. A field may
+    /// have the name of a type too, so only what follows a `:` counts.
+    fn declare_named(&mut self, items: &'f [Sexp], sps: &'f [SpanTree]) -> R<()> {
+        for (i, (e, sp)) in items.iter().zip(sps).enumerate() {
+            if i > 0 && sym(&items[i - 1]) == Some(":") {
+                self.declare_in(e, sp)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn declare_in(&mut self, e: &'f Sexp, sp: &'f SpanTree) -> R<()> {
+        match e {
+            Sexp::Sym(s) if self.forms.contains_key(s.as_str()) => self.declare(s, sp.at),
+            Sexp::List(v) | Sexp::Vector(v) => v.iter().zip(&sp.kids).try_for_each(|(x, xsp)| self.declare_in(x, xsp)),
+            _ => Ok(()),
+        }
+    }
 }
 
 struct Lowerer<'m> {
+    records: &'m Records,
     globals: &'m HashMap<String, FnIdx>,
     next_id: ExprId,
     scope: Vec<String>,
@@ -338,7 +524,7 @@ impl Lowerer<'_> {
         let Some(Sexp::Vector(ps)) = items.get(2) else {
             return Err(syntax(sp.at, format!("defn {} needs a [params] vector", name)));
         };
-        let params: Vec<Param> = params(ps, &kids[2])?
+        let params: Vec<Param> = params(ps, &kids[2], self.records)?
             .into_iter()
             .map(|p| match p.ty {
                 Some(ty) => Ok(Param { name: p.name, ty, at: p.at }),
@@ -348,7 +534,7 @@ impl Lowerer<'_> {
         if items.get(3).and_then(sym) != Some("->") || items.get(4).is_none() {
             return Err(Diag::new(ErrorKind::Type, kids[1].at, format!("defn {} needs a return type: `[params] -> T`", name)));
         }
-        let ret = parse_type(&items[4], &kids[4])?;
+        let ret = parse_type(&items[4], &kids[4], self.records)?;
 
         self.scope = params.iter().map(|p| p.name.clone()).collect();
         let mut spec = Spec::default();
@@ -415,10 +601,58 @@ impl Lowerer<'_> {
         if let Some(&i) = self.globals.get(s) {
             return Ok(ExprKind::Global(i));
         }
+        match resolve_type_name(self.records, s) {
+            TypeName::Getter(r, i) => return Ok(ExprKind::Getter(r.clone(), i)),
+            TypeName::Make(r) => {
+                return Err(Diag::new(ErrorKind::Type, at, format!("`{}` is not a value; write {}", s, make_usage(r))));
+            }
+            TypeName::With(r) => {
+                return Err(Diag::new(ErrorKind::Type, at, format!("`{}` is not a value; write {}", s, with_usage(r))));
+            }
+            TypeName::None => {}
+        }
         if let Some(b) = Builtin::from_name(s) {
             return Ok(ExprKind::Builtin(b));
         }
         Err(Diag::new(ErrorKind::Unbound, at, format!("unbound symbol `{}`", s)))
+    }
+
+    /// `:qty E ...`: the number of the field that each value is for. They
+    /// come in the order of the declaration, so that one meaning has one
+    /// text (D54).
+    fn field_values(&mut self, r: &Record, items: &[Sexp], sps: &[SpanTree], at: Pos, usage: &str) -> R<Vec<(usize, Expr)>> {
+        let mut out: Vec<(usize, Expr)> = Vec::new();
+        for (pair, psp) in items.chunks(2).zip(sps.chunks(2)) {
+            let bad = |at: Pos, msg: String| Err(Diag::new(ErrorKind::Type, at, format!("{}; write {}", msg, usage)));
+            let Sexp::Kw(k) = &pair[0] else { return bad(psp[0].at, format!("expected a field of {}, got `{}`", r.name, flat(&pair[0]))) };
+            let Some(i) = r.field(k) else { return bad(psp[0].at, format!("{} has no field `{}`", r.name, k)) };
+            if out.last().is_some_and(|(last, _)| *last >= i) {
+                return bad(psp[0].at, format!("field `{}` of {} is repeated or out of order", k, r.name));
+            }
+            let Some(value) = pair.get(1) else { return bad(at, format!("field `{}` has no value", k)) };
+            out.push((i, self.expr(value, &psp[1])?));
+        }
+        Ok(out)
+    }
+
+    fn make(&mut self, r: &Arc<Record>, items: &[Sexp], sps: &[SpanTree], at: Pos) -> R<ExprKind> {
+        let usage = make_usage(r);
+        let values = self.field_values(r, items, sps, at, &usage)?;
+        // In order and without repeats, so only a missing one is left.
+        if let Some(i) = (0..r.fields.len()).find(|i| values.get(*i).is_none_or(|(got, _)| got != i)) {
+            return Err(Diag::new(ErrorKind::Type, at, format!("field `{}` of {} is missing; write {}", r.fields[i].0, r.name, usage)));
+        }
+        Ok(ExprKind::Make(r.clone(), values.into_iter().map(|(_, e)| e).collect()))
+    }
+
+    fn with(&mut self, r: &Arc<Record>, items: &[Sexp], sps: &[SpanTree], at: Pos) -> R<ExprKind> {
+        let usage = with_usage(r);
+        if items.len() < 2 || matches!(items[0], Sexp::Kw(_)) {
+            return Err(Diag::new(ErrorKind::Type, at, format!("{}.with needs a value and a field; write {}", r.name, usage)));
+        }
+        let base = self.expr(&items[0], &sps[0])?;
+        let new = self.field_values(r, &items[1..], &sps[1..], at, &usage)?;
+        Ok(ExprKind::With(r.clone(), Box::new(base), new))
     }
 
     fn exprs(&mut self, es: &[Sexp], sps: &[SpanTree]) -> R<Vec<Expr>> {
@@ -445,6 +679,19 @@ impl Lowerer<'_> {
             Sexp::List(items) => {
                 let Some(head) = items.first() else { return Err(syntax(at, "() is not an expression")) };
                 let kids = &sp.kids;
+                // Like a `defn`, a record gives way to a local of its name.
+                let local = |s: &str| self.scope.iter().any(|n| n == s);
+                match sym(head).filter(|s| !local(s)).map_or(TypeName::None, |s| resolve_type_name(self.records, s)) {
+                    TypeName::Make(r) => {
+                        let kind = self.make(r, &items[1..], &kids[1..], at)?;
+                        return Ok(self.node(at, kind));
+                    }
+                    TypeName::With(r) => {
+                        let kind = self.with(r, &items[1..], &kids[1..], at)?;
+                        return Ok(self.node(at, kind));
+                    }
+                    TypeName::Getter(..) | TypeName::None => {}
+                }
                 match sym(head) {
                     Some("if") => {
                         if items.len() != 4 {
@@ -480,7 +727,7 @@ impl Lowerer<'_> {
                         let Some(Sexp::Vector(ps)) = items.get(1) else {
                             return Err(syntax(at, "(fn [params] body ...)"));
                         };
-                        let ps = params(ps, &kids[1])?;
+                        let ps = params(ps, &kids[1], self.records)?;
                         let depth = self.scope.len();
                         self.scope.extend(ps.iter().map(|p| p.name.clone()));
                         let body = self.body(&items[2..], &kids[2..], at, "fn");
@@ -502,8 +749,17 @@ impl Lowerer<'_> {
     }
 }
 
+fn make_usage(r: &Record) -> String {
+    let fields: String = r.fields.iter().map(|(n, _)| format!(" :{} E", n)).collect();
+    format!("({}{})", r.name, fields)
+}
+
+fn with_usage(r: &Record) -> String {
+    format!("({}.with E :{} E ...), with fields in the order of the record", r.name, r.fields[0].0)
+}
+
 /// `[a : T b c : U]`. Types are optional here; `defn` demands them.
-fn params(v: &[Sexp], sp: &SpanTree) -> R<Vec<LambdaParam>> {
+fn params(v: &[Sexp], sp: &SpanTree, records: &Records) -> R<Vec<LambdaParam>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < v.len() {
@@ -516,7 +772,7 @@ fn params(v: &[Sexp], sp: &SpanTree) -> R<Vec<LambdaParam>> {
                     let Some(t) = v.get(i + 1) else {
                         return Err(syntax(at, format!("parameter `{}` has `:` but no type", s)));
                     };
-                    ty = Some(parse_type(t, &sp.kids[i + 1])?);
+                    ty = Some(parse_type(t, &sp.kids[i + 1], records)?);
                     i += 2;
                 }
                 out.push(LambdaParam { name: s.clone(), ty, at });
@@ -545,22 +801,24 @@ fn budget(xs: &[Sexp], sps: &[SpanTree]) -> R<Budget> {
     Ok(b)
 }
 
-pub fn parse_type(e: &Sexp, sp: &SpanTree) -> R<Type> {
-    let bad =
-        || Diag::new(ErrorKind::Type, sp.at, format!("unknown type `{}`; expected i64, Bool, Str, (Vec T) or (Fn [T ...] R)", flat(e)));
+fn parse_type(e: &Sexp, sp: &SpanTree, records: &Records) -> R<Type> {
+    let bad = || {
+        let msg = format!("unknown type `{}`; expected i64, Bool, Str, (Vec T), (Fn [T ...] R) or a record", flat(e));
+        Diag::new(ErrorKind::Type, sp.at, msg)
+    };
     match e {
         Sexp::Sym(s) => match s.as_str() {
             "i64" => Ok(Type::I64),
             "Bool" => Ok(Type::Bool),
             "Str" => Ok(Type::Str),
-            _ => Err(bad()),
+            name => records.get(name).map(|r| Type::Record(r.clone())).ok_or_else(bad),
         },
         Sexp::List(v) => match (v.first().and_then(sym), v.len()) {
-            (Some("Vec"), 2) => Ok(Type::Vec(Box::new(parse_type(&v[1], &sp.kids[1])?))),
+            (Some("Vec"), 2) => Ok(Type::Vec(Box::new(parse_type(&v[1], &sp.kids[1], records)?))),
             (Some("Fn"), 3 | 5) => {
                 let Sexp::Vector(ps) = &v[1] else { return Err(bad()) };
-                let ps = ps.iter().zip(&sp.kids[1].kids).map(|(p, psp)| parse_type(p, psp)).collect::<R<_>>()?;
-                let ret = parse_type(&v[2], &sp.kids[2])?;
+                let ps = ps.iter().zip(&sp.kids[1].kids).map(|(p, psp)| parse_type(p, psp, records)).collect::<R<_>>()?;
+                let ret = parse_type(&v[2], &sp.kids[2], records)?;
                 let effs = match v.get(3..) {
                     Some([Sexp::Kw(k), Sexp::Vector(es)]) if k == "effects" => effect_set(es, &sp.kids[4])?,
                     Some([]) => EffectSet::new(),
@@ -664,6 +922,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn records_may_refer_to_one_another_in_any_order_but_not_in_a_cycle() {
+        let m = lower_src("(record A [B : i64 b : (Vec B)])\n(defn f [a : A] -> i64 (A.B a))\n(record B [c : C])\n(record C [n : i64])")
+            .unwrap();
+        assert_eq!(m.types.iter().map(|t| t.record.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+        assert_eq!(m.fns.len(), 1);
+        let Type::Vec(b) = &m.types[0].record.fields[1].1 else { panic!() };
+        assert_eq!(**b, Type::Record(m.types[1].record.clone()));
+        for src in ["(record A [a : A])", "(record A [b : (Vec B)]) (record B [a : A])"] {
+            let e = lower_src(src).unwrap_err();
+            assert!(e.kind == ErrorKind::Load && e.msg.contains("A contains itself via (A"), "{:?}", e);
+        }
+    }
+
+    #[test]
+    fn malformed_records_are_rejected() {
+        for (src, want) in [
+            ("(record A)", "write a record as"),
+            ("(record A [])", "needs a field"),
+            ("(record A [x])", "field `x` of A needs a type"),
+            ("(record A [x : i64 x : Bool])", "two fields named `x`"),
+            ("(record A [with : i64])", "cannot name a field"),
+            ("(record A [x.y : i64])", "cannot name a field"),
+            ("(record A [f : (Vec (Fn [i64] i64))])", "cannot hold a function"),
+            ("(record A [x : B])", "unknown type `B`"),
+            ("(record a [x : i64])", "cannot name a type"),
+            ("(record A.B [x : i64])", "cannot name a type"),
+            ("(record Vec [x : i64])", "cannot name a type"),
+            ("(record A [x : i64]) (record A [x : i64])", "duplicate definition of A"),
+            ("(record A [x : i64]) (defn A [] -> i64 1)", "duplicate definition of A"),
+            ("(defn A.x [] -> i64 1) (record A [x : i64])", "duplicate definition of A.x"),
+            ("(defn A.with [] -> i64 1) (record A [x : i64])", "duplicate definition of A.with"),
+        ] {
+            let e = lower_src(src).unwrap_err();
+            assert!(e.msg.contains(want) && e.at.is_some(), "{}: {:?}", src, e);
+        }
+        assert!(lower_src("(record A [x : i64]) (defn A.y [] -> i64 1)").is_ok());
+    }
+
+    #[test]
+    fn a_record_value_names_its_fields_in_order() {
+        let of = |e: &str| lower_src(&format!("(record P [x : i64 y : i64])\n(defn f [p : P] -> P {})", e));
+        assert!(of("(P.with (P :x 1 :y (P.x p)) :y 2)").is_ok());
+        for (e, want) in [
+            ("(P :x 1)", "field `y` of P is missing"),
+            ("(P :y 1)", "field `x` of P is missing"),
+            ("(P)", "field `x` of P is missing"),
+            ("(P :y 1 :x 1)", "field `x` of P is repeated or out of order"),
+            ("(P :x 1 :x 1 :y 1)", "field `x` of P is repeated or out of order"),
+            ("(P :x 1 :y 1 :z 1)", "P has no field `z`"),
+            ("(P 1 2)", "expected a field of P, got `1`"),
+            ("(P :x 1 :y)", "field `y` has no value"),
+            ("(P.with p)", "needs a value and a field"),
+            ("(P.with :x 1)", "needs a value and a field"),
+            ("(P.with p :y 1 :x 1)", "repeated or out of order"),
+            ("(P.with p :z 1)", "P has no field `z`"),
+            ("P", "`P` is not a value"),
+            ("(map P.with [p])", "`P.with` is not a value"),
+            ("(P.z p)", "unbound symbol `P.z`"),
+        ] {
+            let d = of(e).unwrap_err();
+            assert!(d.msg.contains(want) && d.kind.exit_code() == 1, "{}: {:?}", e, d);
+        }
+        // A local of the same name wins, as it does over a `defn`.
+        assert!(lower_src("(record P [x : i64]) (defn f [P : (Fn [i64] i64)] -> i64 (P 1))").is_ok());
     }
 
     #[test]

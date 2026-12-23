@@ -13,11 +13,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::ast::{CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Type};
+use crate::ast::{CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Record, Type};
 use crate::builtin::Builtin;
 use crate::sexp::Pos;
-use crate::smt::{default_array, int_lit, nested_vec_decl, quote_sym, sort, str_lit, vec_sort, COUNTS, I64_MIN, MAX_LEN, PRELUDE};
+use crate::smt::{
+    default_array, eq_fn, field_sel, int_lit, make_record, quote_sym, record_decl, record_sort, sort, str_lit, vec_decl, vec_sort, COUNTS,
+    I64_MIN, MAX_LEN, PRELUDE,
+};
 use crate::types::{Ty, TypeInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -265,6 +269,7 @@ impl<'a> Exec<'a> {
             site: Site::Body,
             clause_depth: 0,
             vec_ops: HashMap::new(),
+            record_ops: HashMap::new(),
             counted: HashMap::new(),
             defs: Vec::new(),
             perms: Vec::new(),
@@ -349,6 +354,8 @@ enum FnV<'a> {
     Lambda(&'a [LambdaParam], &'a [Expr], Rc<Env<'a>>),
     Global(FnIdx),
     Builtin(Builtin),
+    /// Reads a field.
+    Getter(Arc<Record>, usize),
     /// A function parameter: nothing is known about it but its type.
     Unknown,
 }
@@ -368,6 +375,14 @@ enum VecOp {
     Ite(String, String, String),
 }
 
+/// How a record term was built, so that reading a field gives the term the
+/// field was made from, with what is known of it (`VecOp`).
+#[derive(Clone)]
+enum RecordOp {
+    Make(Vec<String>),
+    Ite(String, String, String),
+}
+
 /// How deep callee contracts may refer to other contracts before calls in
 /// them are treated as opaque. Stops a contract that calls its own function.
 const MAX_CLAUSE_DEPTH: usize = 2;
@@ -376,8 +391,8 @@ struct Exec<'a> {
     m: &'a Module,
     ty: &'a TypeInfo,
     fn_name: String,
-    /// The vector sorts that `PRELUDE` lacks and some term uses, each with
-    /// its declaration, after the sort of its elements.
+    /// The sorts of vectors and records that `PRELUDE` lacks and some term
+    /// uses, each with its declaration, after the sorts it is made of.
     sorts: Vec<(String, String)>,
     decls: Vec<String>,
     /// Assumptions in scope: parameter ranges, path conditions, callee
@@ -395,6 +410,7 @@ struct Exec<'a> {
     site: Site,
     clause_depth: usize,
     vec_ops: HashMap<String, VecOp>,
+    record_ops: HashMap<String, RecordOp>,
     /// The constant naming each i64 vector term whose counts are defined.
     counted: HashMap<String, String>,
     /// Definitions of those constants. No branch condition guards them, so
@@ -434,16 +450,32 @@ impl<'a> Exec<'a> {
     fn vs(&mut self, t: &Ty) -> Option<String> {
         let Ty::Vec(elem) = t else { return None };
         let s = vec_sort(elem)?;
-        if let Some(inner) = self.vs(elem) {
-            if !self.sorts.iter().any(|(name, _)| *name == s) {
-                self.sorts.push((s.clone(), nested_vec_decl(&inner)));
-            }
+        if matches!(**elem, Ty::Vec(_) | Ty::Record(_)) {
+            let inner = self.sort(elem)?;
+            self.declare(&s, || vec_decl(&inner));
         }
         Some(s)
     }
 
     fn sort(&mut self, t: &Ty) -> Option<String> {
+        if let Ty::Record(r) = t {
+            let s = record_sort(r);
+            if !self.sorts.iter().any(|(name, _)| *name == s) {
+                for (_, t) in &r.fields {
+                    self.sort(&Ty::from_type(t));
+                }
+                let decl = record_decl(r)?;
+                self.declare(&s, || decl);
+            }
+            return Some(s);
+        }
         self.vs(t).or_else(|| sort(t))
+    }
+
+    fn declare(&mut self, sort: &str, decl: impl FnOnce() -> String) {
+        if !self.sorts.iter().any(|(name, _)| name == sort) {
+            self.sorts.push((sort.to_string(), decl()));
+        }
     }
 
     // ---------- obligations ----------
@@ -527,7 +559,7 @@ impl<'a> Exec<'a> {
                 if runs {
                     v.push(format!("(<= (len-{} {}) {})", s, term, MAX_LEN));
                 }
-                if matches!(**e, Ty::I64 | Ty::Vec(_)) {
+                if has_range(e) {
                     let i = self.binder();
                     let of_each = self.range_facts(&format!("(select (arr-{} {}) {})", s, term, i), e);
                     let of_each = if let [one] = &of_each[..] { one.clone() } else { format!("(and {})", of_each.join(" ")) };
@@ -541,8 +573,49 @@ impl<'a> Exec<'a> {
                 }
                 v
             }
+            Ty::Record(r) => {
+                let fields = r.fields.iter().enumerate();
+                fields.flat_map(|(i, (_, t))| self.range_facts(&format!("({} {})", field_sel(r, i), term), &Ty::from_type(t))).collect()
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// Field `i` of the record `term`.
+    fn field(&mut self, r: &Record, i: usize, term: &str) -> String {
+        let t = Ty::from_type(&r.fields[i].1);
+        match self.record_ops.get(term).cloned() {
+            Some(RecordOp::Make(fields)) => fields[i].clone(),
+            Some(RecordOp::Ite(c, a, b)) => {
+                let (a, b) = (self.field(r, i, &a), self.field(r, i, &b));
+                self.ite(c, a, b, &t)
+            }
+            None => {
+                let read = format!("({} {})", field_sel(r, i), term);
+                if is_constant(term) || self.counted.get(term).is_some_and(|n| n == term) {
+                    // As good as a constant for `counts_of`.
+                    self.counted.insert(read.clone(), read.clone());
+                }
+                read
+            }
+        }
+    }
+
+    fn make_record(&mut self, r: &Arc<Record>, fields: Vec<String>) -> V<'a> {
+        self.sort(&Ty::Record(r.clone()));
+        let term = make_record(r, &fields);
+        self.record_ops.insert(term.clone(), RecordOp::Make(fields));
+        V::T(term)
+    }
+
+    fn ite(&mut self, c: String, a: String, b: String, t: &Ty) -> String {
+        let term = format!("(ite {} {} {})", c, a, b);
+        match t {
+            Ty::Vec(_) => drop(self.vec_ops.insert(term.clone(), VecOp::Ite(c, a, b))),
+            Ty::Record(_) => drop(self.record_ops.insert(term.clone(), RecordOp::Ite(c, a, b))),
+            _ => {}
+        }
+        term
     }
 
     /// A new unconstrained value of type `t`, known only to be in range.
@@ -566,7 +639,7 @@ impl<'a> Exec<'a> {
         if let Some(n) = self.counted.get(term) {
             return n.clone();
         }
-        if term.starts_with('|') && term.ends_with('|') && term.matches('|').count() == 2 {
+        if is_constant(term) {
             return term.to_string();
         }
         let n = self.fresh_sym("counted");
@@ -814,6 +887,10 @@ impl<'a> Exec<'a> {
             // Requires of a function passed by value stay checked at run time.
             V::F(FnV::Global(i)) => self.call_global(i, args, at, false),
             V::F(FnV::Builtin(b)) => self.builtin(b, args, &ps, &ret, at),
+            V::F(FnV::Getter(r, i)) => match &args[..] {
+                [V::T(x)] => V::T(self.field(&r, i, x)),
+                _ => self.fresh_val(&ret, "field"),
+            },
             V::F(FnV::Unknown) | V::Opaque | V::T(_) => self.fresh_val(&ret, "call"),
         }
     }
@@ -876,13 +953,7 @@ impl<'a> Exec<'a> {
                 let tv = self.under(&ct, |x| x.eval(th, env));
                 let fv = self.under(&format!("(not {})", ct), |x| x.eval(el, env));
                 match (tv, fv) {
-                    (V::T(a), V::T(b)) => {
-                        let term = format!("(ite {} {} {})", ct, a, b);
-                        if matches!(t, Ty::Vec(_)) {
-                            self.vec_ops.insert(term.clone(), VecOp::Ite(ct, a, b));
-                        }
-                        V::T(term)
-                    }
+                    (V::T(a), V::T(b)) => V::T(self.ite(ct, a, b, &t)),
                     _ => self.fresh_val(&t, "if"),
                 }
             }
@@ -897,6 +968,24 @@ impl<'a> Exec<'a> {
                 r
             }
             ExprKind::Do(es) => self.eval_seq(es, env),
+            ExprKind::Getter(r, i) => V::F(FnV::Getter(r.clone(), *i)),
+            ExprKind::Make(r, values) => {
+                let vals: Vec<V<'a>> = values.iter().map(|x| self.eval(x, env)).collect();
+                match terms(vals) {
+                    Some(fields) => self.make_record(r, fields),
+                    None => self.fresh_val(&t, "record"),
+                }
+            }
+            ExprKind::With(r, base, new) => {
+                let base = self.eval(base, env);
+                let vals: Vec<V<'a>> = new.iter().map(|(_, x)| self.eval(x, env)).collect();
+                let (V::T(base), Some(vals)) = (base, terms(vals)) else { return self.fresh_val(&t, "record") };
+                let mut fields: Vec<String> = (0..r.fields.len()).map(|i| self.field(r, i, &base)).collect();
+                for ((i, _), v) in new.iter().zip(vals) {
+                    fields[*i] = v;
+                }
+                self.make_record(r, fields)
+            }
             ExprKind::And(es) => self.junction(es, env, true),
             ExprKind::Or(es) => self.junction(es, env, false),
             ExprKind::Call(f, args) => {
@@ -1004,10 +1093,7 @@ impl<'a> Exec<'a> {
                 self.require(VcKind::Overflow, at, format!("(not (and (= {} {}) (= {} (- 1))))", t(0), I64_MIN, t(1)));
                 format!("({} {} {})", if b == B::Div { "tdiv" } else { "mod" }, t(0), t(1))
             }
-            B::Eq => match &first {
-                Some(s) => format!("(eq-{} {} {})", s, t(0), t(1)),
-                None => format!("(= {} {})", t(0), t(1)),
-            },
+            B::Eq => format!("({} {} {})", eq_fn(&tys[0]).expect("the type checker rejects functions"), t(0), t(1)),
             B::Lt => format!("(< {} {})", t(0), t(1)),
             B::Le => format!("(<= {} {})", t(0), t(1)),
             B::Gt => format!("(> {} {})", t(0), t(1)),
@@ -1188,6 +1274,24 @@ impl<'a> Exec<'a> {
     }
 }
 
+/// Whether `range_facts` says anything of the elements of a vector of `t`.
+fn has_range(t: &Ty) -> bool {
+    match t {
+        Ty::I64 | Ty::Vec(_) => true,
+        Ty::Record(r) => r.fields.iter().any(|(_, t)| has_range(&Ty::from_type(t))),
+        _ => false,
+    }
+}
+
+fn is_constant(term: &str) -> bool {
+    term.starts_with('|') && term.ends_with('|') && term.matches('|').count() == 2
+}
+
+/// The terms of `vals`, if all have an encoding.
+fn terms(vals: Vec<V<'_>>) -> Option<Vec<String>> {
+    vals.into_iter().map(|v| if let V::T(x) = v { Some(x) } else { None }).collect()
+}
+
 /// The obligation a builtin raises when it can fail at run time.
 fn failure_kind(b: Builtin) -> Option<VcKind> {
     use Builtin as B;
@@ -1333,6 +1437,68 @@ mod tests {
     }
 
     #[test]
+    fn records_are_encoded() {
+        let decls = "(record Order [id : i64 qty : i64 tags : (Vec Str)])
+             (record Box [top : Order rest : (Vec Order)])
+             (record Bag [items : (Vec i64) n : i64])";
+        for src in [
+            "(defn clear [o : Order] -> Order (:ensures (= (Order.qty result) 0) (= (Order.tags result) (Order.tags o)) (= result (Order.with o :qty 0)))
+               (Order.with o :qty 0))",
+            "(defn make [n : i64] -> Order (:ensures (= (Order.id result) n) (= result (Order :id n :qty 1 :tags [\"a\"]))) (Order :id n :qty 1 :tags [\"a\"]))",
+            "(defn copy [o : Order] -> Order (:ensures (= result o)) (Order :id (Order.id o) :qty (Order.qty o) :tags (Order.tags o)))",
+            // Equal at run time, though the arrays differ past the end.
+            "(defn same [o : Order] -> Bool (:ensures result) (= (Order.with o :tags (slice [\"a\" \"b\"] 0 1)) (Order.with o :tags [\"a\"])))",
+            "(defn deep [b : Box] -> Bool (:ensures result) (= (Box.with b :rest (rest (cons (Box.top b) (Box.rest b)))) b))",
+            "(defn push [o : Order os : (Vec Order)] -> (Vec Order) (:requires (all? (fn [x] (>= (Order.qty x) 0)) (cons o os)))
+               (:ensures (all? (fn [x] (>= (Order.qty x) 0)) result)) (cons o os))",
+            "(defn halves [os : (Vec Order)] -> Bool (:ensures result)
+               (:requires (all? (fn [x] (>= (Order.qty x) 0)) (slice os 0 (/ (len os) 2)))
+                          (all? (fn [x] (>= (Order.qty x) 0)) (slice os (/ (len os) 2) (len os))))
+               (all? (fn [x] (>= (Order.qty x) 0)) os))",
+            "(defn ids [os : (Vec Order)] -> (Vec i64) (:requires (sorted? (map Order.id os))) (:ensures (sorted? result) (= (len result) (len os))) (map Order.id os))",
+            // Every field is in the range of its type.
+            "(defn pred [b : Box] -> i64 (:requires (> (Order.qty (Box.top b)) 0)) (- (Order.qty (Box.top b)) 1))",
+            "(defn first [b : Box] -> i64 (:requires (not (empty? (Box.rest b)))) (mod (Order.id (get (Box.rest b) 0)) 7))",
+            // The vector in a field keeps how it was made, also through an `if`.
+            "(defn rot [b : Bag] -> Bag (:ensures (perm? (Bag.items result) (Bag.items b)))
+               (if (empty? (Bag.items b)) b (Bag.with b :items (concat (rest (Bag.items b)) [(get (Bag.items b) 0)]))))",
+            "(defn held [xs : (Vec i64) c : Bool] -> (Vec i64) (:ensures (perm? result xs))
+               (Bag.items (if c (Bag :items (concat xs []) :n 0) (Bag :items xs :n 1))))",
+        ] {
+            assert_all(&format!("{} {}", decls, src), "proved");
+        }
+    }
+
+    #[test]
+    fn wrong_claims_about_records_are_not_proved() {
+        let decls = "(record Order [id : i64 qty : i64 tags : (Vec Str)]) (record Bag [items : (Vec i64) n : i64])";
+        for claim in [
+            // False at run time. `=` of SMT-LIB would tell the arrays apart.
+            "(not (= (Order.with o :tags (slice [\"a\" \"b\"] 0 1)) (Order.with o :tags [\"a\"])))",
+            "(not (= [(Order.with o :tags (slice [\"a\" \"b\"] 0 1))] [(Order.with o :tags [\"a\"])]))",
+            "(= (Order.with o :id 1) o)",
+            "(= (Order.id o) (Order.qty o))",
+            "(= (Order.id (Order.with o :id 1)) (Order.id o))",
+            "(perm? (Bag.items b) (Bag.items (Bag.with b :items (cons 1 (Bag.items b)))))",
+            "(>= (Order.id (Order.with o :qty 5)) 0)",
+        ] {
+            let src = format!("{} (defn f [o : Order b : Bag] -> Bool (:ensures result) {})", decls, claim);
+            let Some(v) = verdicts(&src) else { return };
+            let ens = v.iter().find(|(_, k, _)| k == "ensures :clause 0").expect("an ensures VC");
+            assert!(!ens.2.starts_with("proved") && !ens.2.contains("rejected"), "{}: {:?}", claim, v);
+        }
+    }
+
+    #[test]
+    fn a_counterexample_shows_records() {
+        let src = "(record Order [id : i64 tags : (Vec Str)]) (record Box [top : Order rest : (Vec Order)])
+            (defn f [b : Box] -> Bool (:requires (= b (Box :top (Order :id -3 :tags [\"a\"]) :rest [(Order :id 1 :tags [])]))) (:ensures result) false)";
+        let Some(v) = verdicts(src) else { return };
+        let want = "failed (b (Box :top (Order :id -3 :tags [\"a\"]) :rest [(Order :id 1 :tags [])]))";
+        assert_eq!(v, [("f".into(), "ensures :clause 0".into(), want.into())]);
+    }
+
+    #[test]
     fn a_script_declares_only_the_sorts_it_uses() {
         let nested = |src: &str| {
             let obs = obligations(src);
@@ -1341,6 +1507,18 @@ mod tests {
         };
         assert!(nested("(defn f [a : i64 xs : (Vec Str)] -> i64 (+ a 1))").is_empty());
         assert_eq!(nested("(defn f [a : i64 xs : (Vec (Vec (Vec Bool)))] -> i64 (+ a 1))"), ["B ", "VB"]);
+        let decls = "(record A [bs : (Vec B)]) (record B [n : i64])";
+        let records = |src: &str| {
+            let obs = obligations(&format!("{} {}", decls, src));
+            let Goal::Script(s) = &obs[0].goal else { panic!("{:?}", obs) };
+            s.lines()
+                .filter_map(|l| l.strip_prefix("(declare-datatype "))
+                .skip(3)
+                .map(|l| l.split(' ').next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records("(defn f [a : i64] -> i64 (+ a 1))"), Vec::<String>::new());
+        assert_eq!(records("(defn f [a : i64 r : A] -> i64 (+ a 1))"), ["R%.B", "VR%.B", "R%.A"]);
     }
 
     #[test]

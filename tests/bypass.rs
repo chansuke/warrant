@@ -276,6 +276,43 @@ fn a_bound_name_of_the_solver_cannot_capture_another() {
     passes_all_but_timing("capture-honest", SPEC, &true_claim);
 }
 
+/// D56: the types of a spec are what a human approved. An implementation that
+/// could declare one again would change what every contract means.
+#[test]
+fn an_implementation_cannot_change_the_types_of_the_spec() {
+    if !have_z3() {
+        return;
+    }
+    let spec = "(record P [x : i64 y : i64])
+(defn f [p : P] -> P (:effects []) (:requires (< (P.x p) 50)) (:ensures (= (P.x result) (+ 1 (P.x p))) (= (P.y result) (P.y p))))
+(defn main [] -> P (:effects []) (:budget (wall-ms 60000)) (f (P :x 1 :y 2)))
+";
+    let f = &spec[spec.find("(defn f").unwrap()..spec.find(")\n(defn main").unwrap()];
+    let honest = format!("{} (P.with p :x (+ 1 (P.x p))))", f);
+    passes_all_but_timing("types-honest", spec, &honest);
+    // A type of its own is the implementation's business.
+    let own = format!("(record Mine [p : P n : i64])\n{} (let [m (Mine :p p :n 1)] (P.with (Mine.p m) :x (+ (Mine.n m) (P.x p)))))", f);
+    passes_all_but_timing("types-own", spec, &own);
+
+    let again = "the spec defines the type P; give yours another name";
+    for (name, imp, want) in [
+        ("swapped", format!("(record P [y : i64 x : i64])\n{}", honest), again),
+        ("same", format!("(record P [x : i64 y : i64])\n{}", honest), again),
+        ("function", format!("(defn P [] -> i64 (:effects []) 1)\n{}", honest), again),
+        ("wrong-field", format!("{} (P :x (+ 1 (P.x p)) :y (P.x p)))", f), ":vc (ensures :clause 1) :status failed"),
+        ("other-type", format!("(record O [x : i64 y : i64])\n{} (O :x (+ 1 (P.x p)) :y (P.y p)))", f), "expected P, got O"),
+    ] {
+        fails(&format!("types-{}", name), spec, &imp, want);
+    }
+    // Like the name of a builtin, the name of what reads a field is taken.
+    for name in ["P.y", "P.with"] {
+        let imp = format!("(defn {} [p : P] -> i64 (:effects []) 0)\n{}", name, honest);
+        let o = conform("types-getter", spec, &imp);
+        assert_eq!(o.code, 2, "{}", o.stdout);
+        assert!(o.stdout.contains(&format!("duplicate definition of {}, which a record defines", name)), "{}", o.stdout);
+    }
+}
+
 /// D39: an agent can write to the user's cache, so `conform` reads a cache
 /// only when told to, and the judge never tells it to.
 #[test]

@@ -2,7 +2,7 @@
 //! clause and flags every change that could let a weaker implementation
 //! through: a dropped or changed `:ensures`, a new or changed `:requires`,
 //! wider `:effects`, a looser `:budget`, a changed signature, a removed
-//! function. Changes to bodies and `:decreases` are listed apart; those an
+//! function, a changed or removed type. Changes to bodies and `:decreases` are listed apart; those an
 //! agent may merge. In a spec file a changed body is flagged too.
 //!
 //! When the pre/postconditions changed, a solver may show the new contract
@@ -39,8 +39,9 @@ impl Verdict {
 #[derive(Debug, PartialEq)]
 pub struct SpecChange {
     pub fn_name: String,
-    /// `ensures`, `requires`, `effects`, `budget`, `signature`, `defn`, and
-    /// `body` in a spec file
+    /// `ensures`, `requires`, `effects`, `budget`, `signature`, `defn`,
+    /// `type` (then `fn_name` is the name of the type), and `body` in a spec
+    /// file
     pub clause: &'static str,
     /// `added`, `removed`, `expanded`, `narrowed`, `loosened`, `tightened`, `changed`
     pub change: &'static str,
@@ -110,6 +111,25 @@ fn compare(old: &Module, new: &Module, solver: Option<&dyn Solver>, fixed_bodies
     let mut bodies = Vec::new();
     let mut measures = Vec::new();
     let change = |f: &str, clause, change, verdict, detail: String| SpecChange { fn_name: f.to_string(), clause, change, verdict, detail };
+    // Contracts and signatures name types, so another declaration changes
+    // what they mean though their text stays (D56).
+    let find = |m: &Module, name: &str| m.types.iter().find(|t| t.record.name == name).map(|t| t.source.clone());
+    let mut same_types = true;
+    for o in &old.types {
+        let name = o.record.name.as_str();
+        let now = find(new, name);
+        if now.as_ref() != Some(&o.source) {
+            same_types = false;
+            let (how, detail) = match now {
+                None => ("removed", format!(" :old {}", flat(&o.source))),
+                Some(n) => ("changed", format!(" :old {} :new {}", flat(&o.source), flat(&n))),
+            };
+            spec.push(change(name, "type", how, Verdict::Weakened, detail));
+        }
+    }
+    for n in new.types.iter().filter(|n| find(old, &n.record.name).is_none()) {
+        spec.push(change(&n.record.name, "type", "added", Verdict::New, format!(" :new {}", flat(&n.source))));
+    }
     for o in &old.fns {
         if new.get(&o.name).is_none() {
             spec.push(change(&o.name, "defn", "removed", Verdict::Weakened, String::new()));
@@ -148,7 +168,8 @@ fn compare(old: &Module, new: &Module, solver: Option<&dyn Solver>, fixed_bodies
         let (ens_gone, ens_new) = (missing(&oe, &ne), missing(&ne, &oe));
         let (req_new, req_gone) = (missing(&nr, &or), missing(&or, &nr));
         let suspect = !ens_gone.is_empty() || !req_new.is_empty();
-        let refined = suspect && same_signature && solver.is_some_and(|s| refines(o, new, s));
+        // Old clauses would be read with the new types.
+        let refined = suspect && same_signature && same_types && solver.is_some_and(|s| refines(o, new, s));
         let weak = if refined { Verdict::Refined } else { Verdict::Weakened };
         for e in ens_gone {
             spec.push(change(name, "ensures", "removed", weak, format!(" :old {}", flat(e))));
@@ -218,7 +239,8 @@ fn refines(old: &FnDecl, new: &Module, solver: &dyn Solver) -> bool {
         }
     }
     defn.push(Sexp::List(std::iter::once(sym(&old.name)).chain(old.params.iter().map(|p| sym(&p.name))).collect()));
-    let forms: Vec<Sexp> = new.fns.iter().map(|d| d.source.clone()).chain([Sexp::List(defn)]).collect();
+    let types = new.types.iter().map(|t| t.source.clone());
+    let forms: Vec<Sexp> = types.chain(new.fns.iter().map(|d| d.source.clone())).chain([Sexp::List(defn)]).collect();
     let spans: Vec<SpanTree> = forms.iter().map(SpanTree::synthetic).collect();
     // Obligations of a spec file have no body. A program's `defn`s all have
     // one: its own `lower` made sure.
@@ -363,6 +385,40 @@ mod tests {
             assert!(d.weakened() && d.bodies.is_empty(), "{}", d.to_sexp("a", "b"));
         }
         assert!(diff_specs(&spec_module(SPEC), &spec_module(SPEC), None).spec.is_empty());
+    }
+
+    const TYPED: &str = "(record P [x : i64 y : i64])
+        (defn f [p : P] -> P (:effects []) (:ensures (> (P.x result) 0)) p)";
+
+    #[test]
+    fn a_changed_type_weakens_what_names_it() {
+        for (from, to, want) in [
+            ("y : i64", "y : Bool", "P type changed weakened"),
+            ("x : i64 y : i64", "y : i64 x : i64", "P type changed weakened"),
+            ("y : i64]", "y : i64 z : i64]", "P type changed weakened"),
+            ("(record P", "(record Q [n : i64]) (record P", "Q type added new"),
+        ] {
+            assert_eq!(changes(TYPED, &TYPED.replace(from, to)), [want]);
+        }
+        let unused = TYPED.replace("(record P", "(record Q [n : i64]) (record P");
+        assert_eq!(changes(&unused, TYPED), ["Q type removed weakened"]);
+        assert!(changes(TYPED, TYPED).is_empty());
+        // The type of a field counts, though the record that has it stays.
+        let nested = "(record In [n : i64]) (record Out [i : In]) (defn f [o : Out] -> Out (:ensures (= result o)) o)";
+        assert_eq!(changes(nested, &nested.replace("n : i64", "n : Bool")), ["In type changed weakened"]);
+    }
+
+    #[test]
+    fn a_contract_is_refined_only_when_its_types_are_the_same() {
+        let Some(z3) = Z3::find_for_test(5000) else { return };
+        let verdicts = |new: &str| -> Vec<&str> {
+            let d = diff(&module(TYPED), &module(new), Some(&z3));
+            d.spec.iter().map(|c| c.verdict.name()).collect()
+        };
+        let stronger = TYPED.replace("(> (P.x result) 0)", "(> (P.x result) 1)");
+        assert_eq!(verdicts(&stronger), ["refined", "strengthened"]);
+        assert_eq!(verdicts(&format!("(record Q [n : i64]) {}", stronger)), ["new", "refined", "strengthened"]);
+        assert_eq!(verdicts(&stronger.replace("y : i64", "y : Bool")), ["weakened", "weakened", "strengthened"]);
     }
 
     #[test]

@@ -84,15 +84,16 @@ struct Case {
 fn case(r: &mut Rng) -> Case {
     let x = RANGES[r.below(RANGES.len() as u64) as usize];
     let y = RANGES[r.below(RANGES.len() as u64) as usize];
-    let src = format!(
-        "(defn f [x : i64 y : i64] -> i64\n  (:requires (<= {} x) (<= x {}) (<= {} y) (<= y {}))\n  (:ensures {})\n  {})\n",
-        x.0,
-        x.1,
-        y.0,
-        y.1,
-        ensures(r),
-        int_expr(r, 2)
-    );
+    let (requires, mut ens, mut body) =
+        (format!("(<= {} x) (<= x {}) (<= {} y) (<= y {})", x.0, x.1, y.0, y.1), ensures(r), int_expr(r, 2));
+    // Now and then through a record and back, which changes nothing.
+    let mut decl = "";
+    if r.below(4) == 0 {
+        decl = "(record P [a : i64 b : i64])\n";
+        ens = format!("(let [p (P.with (P :a y :b x) :a x :b y) x (P.a p) y (P.b p)] {})", ens);
+        body = format!("(let [p (P :a x :b y) x (P.a p) y (P.b (P.with p :a 0))] (P.b (P :a x :b {})))", body);
+    }
+    let src = format!("{}(defn f [x : i64 y : i64] -> i64\n  (:requires {})\n  (:ensures {})\n  {})\n", decl, requires, ens, body);
     Case { src, x, y }
 }
 

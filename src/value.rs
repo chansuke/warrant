@@ -7,6 +7,7 @@
 //! A window that shrinks below a quarter of its buffer is copied out, so a
 //! small slice does not keep a large buffer alive.
 
+use crate::ast::Record;
 use crate::builtin::Builtin;
 use crate::ir::Lambda;
 use std::sync::Arc;
@@ -17,9 +18,44 @@ pub enum Value {
     Bool(bool),
     Str(Arc<str>),
     Vec(Vector),
+    Record(Arc<Data>),
     Closure(Arc<Closure>),
     Func(usize),
     Builtin(Builtin),
+    /// The function that reads a field.
+    Getter(Arc<Record>, usize),
+}
+
+/// A record.
+pub struct Data {
+    pub(crate) ty: Arc<Record>,
+    pub(crate) fields: Vec<Value>,
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        free_nested(&mut self.fields);
+    }
+}
+
+impl Data {
+    /// Reads field `i`, moving it out when nothing else refers to `self`.
+    pub(crate) fn field(mut self: Arc<Self>, i: usize) -> Value {
+        match Arc::get_mut(&mut self) {
+            Some(d) => std::mem::replace(&mut d.fields[i], DEAD),
+            None => self.fields[i].clone(),
+        }
+    }
+
+    /// Replaces some fields, in place when nothing else refers to `self`.
+    pub(crate) fn with(mut self: Arc<Self>, new: impl Iterator<Item = (usize, Value)>) -> Arc<Data> {
+        if Arc::get_mut(&mut self).is_none() {
+            self = Arc::new(Data { ty: self.ty.clone(), fields: self.fields.clone() });
+        }
+        let d = Arc::get_mut(&mut self).expect("unique, or just copied");
+        new.for_each(|(i, v)| d.fields[i] = v);
+        self
+    }
 }
 
 pub struct Closure {
@@ -34,13 +70,13 @@ impl Drop for Closure {
 }
 
 /// Drops `values` with a work list instead of recursion when they own
-/// vectors or closures, so freeing a deeply nested value (a vector of a
+/// vectors, records or closures, so freeing a deeply nested value (a vector of a
 /// vector of ..., or the buffers a ConsTail loop releases at once) never
 /// overflows the stack. Values another reference still holds are left alone.
 /// `Arc::into_inner` hands the contents to exactly one of the owners that
 /// let go, so this holds when owners on several threads drop at once.
 fn free_nested(values: &mut Vec<Value>) {
-    if !values.iter().any(|v| matches!(v, Value::Vec(_) | Value::Closure(_))) {
+    if !values.iter().any(|v| matches!(v, Value::Vec(_) | Value::Record(_) | Value::Closure(_))) {
         return;
     }
     let mut work = std::mem::take(values);
@@ -49,6 +85,11 @@ fn free_nested(values: &mut Vec<Value>) {
             Value::Vec(xs) => {
                 if let Some(mut elems) = xs.take_buf() {
                     work.append(&mut elems);
+                }
+            }
+            Value::Record(d) => {
+                if let Some(mut d) = Arc::into_inner(d) {
+                    work.append(&mut d.fields);
                 }
             }
             Value::Closure(c) => {
@@ -68,7 +109,7 @@ fn unique(buf: &mut Option<Arc<Vec<Value>>>) -> Option<&mut Vec<Value>> {
     buf.as_mut().and_then(Arc::get_mut)
 }
 
-/// Fills dead buffer slots.
+/// Fills dead buffer slots, and fields that were moved out.
 const DEAD: Value = Value::Bool(false);
 
 #[derive(Clone)]
@@ -216,6 +257,27 @@ impl Vector {
 
 #[cfg(test)]
 mod tests {
+    /// Every value a vector holds takes this much, so a larger one slows
+    /// programs that never use what made it larger.
+    #[test]
+    fn a_value_takes_four_words() {
+        assert_eq!(std::mem::size_of::<super::Value>(), 32);
+    }
+
+    /// Records nest this deep only without type checking, inside vectors.
+    #[test]
+    fn a_deep_chain_of_records_is_freed_without_recursion() {
+        use super::{Arc, Data, Record, Value, Vector};
+        let ty = Arc::new(Record { name: "R".into(), fields: vec![("v".into(), crate::ast::Type::I64)] });
+        let chain = move || {
+            let mut v = Value::Int(0);
+            for _ in 0..300_000 {
+                v = Value::Record(Arc::new(Data { ty: ty.clone(), fields: vec![Value::Vec(Vector::new(vec![v]))] }));
+            }
+        };
+        std::thread::Builder::new().stack_size(64 << 10).spawn(chain).unwrap().join().unwrap();
+    }
+
     /// D21: the SMT encoding assumes no vector is longer than `MAX_LEN`.
     #[test]
     fn smt_vector_length_bound_covers_every_allocatable_vector() {
