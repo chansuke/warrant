@@ -1,0 +1,504 @@
+//! Differential tests of the SMT encoding of strings, vectors, closures and
+//! quantifiers, next to `soundness.rs`, which covers integers and `perm?`.
+//!
+//! A random claim about vectors is almost never proved, so waiting for a
+//! wrong one to be proved finds little. Here a program is run first, and the
+//! solver is then asked to prove that its result is something else.
+
+use std::sync::Mutex;
+use warrant::ast::lower;
+use warrant::contracts::{Checks, Mode};
+use warrant::ir::Program;
+use warrant::rt::Interp;
+use warrant::sexp::{flat, parse_all_spanned, quote_str, Sexp};
+use warrant::solver::Z3;
+use warrant::verify::{self, Status};
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+    fn pick<'a, T: ?Sized>(&mut self, xs: &[&'a T]) -> &'a T {
+        xs[self.below(xs.len())]
+    }
+    /// Uniform in `-bound..=bound`.
+    fn int(&mut self, bound: i64) -> i64 {
+        self.below(2 * bound as usize + 1) as i64 - bound
+    }
+}
+
+/// The types that have an SMT encoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum T {
+    Int,
+    Bool,
+    Str,
+    Ints,
+    Bools,
+    Strs,
+}
+
+impl T {
+    const SCALARS: [T; 3] = [T::Int, T::Bool, T::Str];
+    const ALL: [T; 6] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs];
+
+    fn src(self) -> &'static str {
+        match self {
+            T::Int => "i64",
+            T::Bool => "Bool",
+            T::Str => "Str",
+            T::Ints => "(Vec i64)",
+            T::Bools => "(Vec Bool)",
+            T::Strs => "(Vec Str)",
+        }
+    }
+    fn vec(self) -> T {
+        match self {
+            T::Int => T::Ints,
+            T::Bool => T::Bools,
+            _ => T::Strs,
+        }
+    }
+    /// The element type of a vector.
+    fn elem(self) -> Option<T> {
+        T::SCALARS.into_iter().find(|t| t.vec() == self && *t != self)
+    }
+}
+
+/// Strings an encoding could confuse: a character and the text of its escape,
+/// quotes, backslashes, and characters on both sides of what Z3 can hold.
+const STRS: &[&str] = &["", "a", "b", "\\u{61}", "\"", "\"\"", "\\", "\n", "é", "\u{2ffff}", "\\u{2ffff}", "\u{30000}", "\\u{30000}"];
+
+/// Few names, so that bindings shadow one another and the parameters.
+const NAMES: &[&str] = &["x", "y", "v", "xs", "n"];
+
+/// Their contracts give facts about fresh constants, as any call does.
+const HELPERS: &str = "(defn same [v : (Vec i64)] -> (Vec i64) (:ensures (= result v)) v)
+(defn size [v : (Vec i64)] -> i64 (:ensures (= result (len v))) (len v))
+(defn pos [a : i64] -> i64 (:requires (> a 0)) (:ensures (= result a)) a)
+";
+
+struct Gen {
+    r: Rng,
+    scope: Vec<(&'static str, T)>,
+}
+
+impl Gen {
+    fn lit(&mut self, t: T) -> String {
+        match t {
+            T::Int => self.r.int(4).to_string(),
+            T::Bool => self.r.one_in(2).to_string(),
+            T::Str => quote_str(self.r.pick(STRS)),
+            _ => {
+                let elem = t.elem().expect("only vectors are left");
+                let items: Vec<String> = (0..self.r.below(4)).map(|_| self.lit(elem)).collect();
+                format!("[{}]", items.join(" "))
+            }
+        }
+    }
+
+    fn leaf(&mut self, t: T) -> String {
+        let innermost = |i: usize| !self.scope[i + 1..].iter().any(|(n, _)| *n == self.scope[i].0);
+        let vars: Vec<&str> = (0..self.scope.len()).filter(|&i| self.scope[i].1 == t && innermost(i)).map(|i| self.scope[i].0).collect();
+        if vars.is_empty() || self.r.one_in(4) {
+            let lit = self.lit(t);
+            return match t.elem() {
+                // The type of `[]` cannot be inferred everywhere.
+                Some(elem) if lit == "[]" => format!("(slice [{}] 0 0)", self.lit(elem)),
+                _ => lit,
+            };
+        }
+        self.r.pick(&vars).to_string()
+    }
+
+    /// What `body` writes with a name of type `t` in scope, and the name.
+    fn with(&mut self, t: T, body: impl FnOnce(&mut Self, &str) -> String) -> (&'static str, String) {
+        let name = self.r.pick(NAMES);
+        self.scope.push((name, t));
+        let b = body(self, name);
+        self.scope.pop();
+        (name, b)
+    }
+
+    /// `(let [v VECTOR] (if GUARD OP ELSE))`, or now and then `OP` with no
+    /// guard, which may fail: then some VC must not be proved.
+    fn guarded(&mut self, vec: T, depth: u32, op: impl FnOnce(&mut Self, &str) -> (String, String, String)) -> String {
+        let v = self.expr(vec, depth);
+        let bare = self.r.one_in(12);
+        let (name, body) = self.with(vec, |g, name| {
+            let (guard, op, other) = op(g, name);
+            if bare {
+                op
+            } else {
+                format!("(if {} {} {})", guard, op, other)
+            }
+        });
+        format!("(let [{} {}] {})", name, v, body)
+    }
+
+    fn lambda(&mut self, from: T, to: T, depth: u32) -> String {
+        let (name, body) = self.with(from, |g, _| g.expr(to, depth));
+        format!("(fn [{} : {}] {})", name, from.src(), body)
+    }
+
+    fn expr(&mut self, t: T, depth: u32) -> String {
+        if depth == 0 || self.r.one_in(6) {
+            return self.leaf(t);
+        }
+        let d = depth - 1;
+        match self.r.below(8) {
+            0 => format!("(if {} {} {})", self.expr(T::Bool, d), self.expr(t, d), self.expr(t, d)),
+            1 => {
+                let of = T::ALL[self.r.below(6)];
+                let v = self.expr(of, d);
+                let (name, body) = self.with(of, |g, _| g.expr(t, d));
+                format!("(let [{} {}] {})", name, v, body)
+            }
+            _ => match t {
+                T::Ints | T::Bools | T::Strs => self.vector(t, d),
+                _ if self.r.one_in(3) => self.guarded(t.vec(), d, |g, v| {
+                    let (i, other) = (g.expr(T::Int, d.min(1)), g.leaf(t));
+                    (format!("(and (<= 0 {i}) (< {i} (len {v})))", i = i, v = v), format!("(get {} {})", v, i), other)
+                }),
+                T::Int => self.int(d),
+                T::Bool => self.bool(d),
+                _ => self.leaf(t),
+            },
+        }
+    }
+
+    fn int(&mut self, d: u32) -> String {
+        match self.r.below(8) {
+            // What `pos` requires is known only where it is called.
+            7 => self.guarded(T::Int, d, |g, v| (format!("(> {} 0)", v), format!("(pos {})", v), g.leaf(T::Int))),
+            0 | 1 => {
+                let op = self.r.pick(&["+", "-", "*"]);
+                format!("({} {} {})", op, self.expr(T::Int, d), self.expr(T::Int, d))
+            }
+            2 => {
+                let (op, by) = (self.r.pick(&["/", "mod"]), self.r.pick(&["2", "-2", "3"]));
+                format!("({} {} {})", op, self.expr(T::Int, d), by)
+            }
+            3 => format!("(size {})", self.expr(T::Ints, d)),
+            4 => format!("(fold (fn [a : i64 b : i64] (+ a b)) 0 {})", self.expr(T::Ints, d)),
+            _ => {
+                let of = T::SCALARS[self.r.below(3)].vec();
+                format!("(len {})", self.expr(of, d))
+            }
+        }
+    }
+
+    fn bool(&mut self, d: u32) -> String {
+        match self.r.below(9) {
+            0 => {
+                let op = self.r.pick(&["<", "<=", ">", ">="]);
+                format!("({} {} {})", op, self.expr(T::Int, d), self.expr(T::Int, d))
+            }
+            1 | 2 => {
+                let of = T::ALL[self.r.below(6)];
+                format!("(= {} {})", self.expr(of, d), self.expr(of, d))
+            }
+            3 => format!("(not {})", self.expr(T::Bool, d)),
+            4 => {
+                let op = self.r.pick(&["and", "or"]);
+                format!("({} {} {})", op, self.expr(T::Bool, d), self.expr(T::Bool, d))
+            }
+            5 => format!("(sorted? {})", self.expr(T::Ints, d)),
+            6 => format!("(perm? {} {})", self.expr(T::Ints, d), self.expr(T::Ints, d)),
+            _ => {
+                let of = T::SCALARS[self.r.below(3)];
+                format!("(all? {} {})", self.lambda(of, T::Bool, d), self.expr(of.vec(), d))
+            }
+        }
+    }
+
+    fn vector(&mut self, t: T, d: u32) -> String {
+        let elem = t.elem().expect("a vector type");
+        match self.r.below(9) {
+            0 => format!("[{} {}]", self.expr(elem, d), self.expr(elem, d)),
+            1 => format!("(concat {} {})", self.expr(t, d), self.expr(t, d)),
+            2 => format!("(cons {} {})", self.expr(elem, d), self.expr(t, d)),
+            3 => self.guarded(t, d, |_, v| (format!("(not (empty? {}))", v), format!("(rest {})", v), v.to_string())),
+            4 | 5 => self.guarded(t, d, |g, v| {
+                let lo = g.expr(T::Int, d.min(1));
+                let hi = if g.r.one_in(2) { format!("(len {})", v) } else { g.expr(T::Int, d.min(1)) };
+                let guard = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (len {v})))", lo = lo, hi = hi, v = v);
+                (guard, format!("(slice {} {} {})", v, lo, hi), v.to_string())
+            }),
+            6 => {
+                let from = T::SCALARS[self.r.below(3)];
+                format!("(map {} {})", self.lambda(from, elem, d), self.expr(from.vec(), d))
+            }
+            7 => format!("(filter {} {})", self.lambda(elem, T::Bool, d), self.expr(t, d)),
+            _ if t == T::Ints && self.r.one_in(2) => format!("(range {})", self.r.below(5)),
+            _ if t == T::Ints => format!("(same {})", self.expr(t, d)),
+            _ => self.leaf(t),
+        }
+    }
+
+    /// `all?` or `map` with a vector built from its element inside: one
+    /// binder within another. What comes before moves the counters that
+    /// number the two kinds of binder, so that their numbers meet.
+    fn nested(&mut self, t: T) -> String {
+        let mut before = String::new();
+        for _ in 0..self.r.below(4) {
+            before += self.r.pick(&["p (size xs) ", "p (all? (fn [a] true) xs) ", "p (rest [0 0]) "]);
+        }
+        let built =
+            self.r.pick(&["(cons x xs)", "(concat [x] xs)", "(concat xs [x])", "(rest (cons 0 (cons x xs)))", "(slice (cons x xs) 0 1)"]);
+        let c = self.r.int(3);
+        let claim = match self.r.below(4) {
+            0 => format!("(all? (fn [y] (<= y x)) {})", built),
+            1 => format!("(sorted? {})", built),
+            2 => format!("(= {} (cons {} xs))", built, c),
+            _ => format!("(< (get {} 0) {})", built, c),
+        };
+        let body = match t {
+            T::Ints => format!("(map (fn [x] (+ {} (get {} 0))) xs)", c, built),
+            _ => format!("(all? (fn [x] {}) xs)", claim),
+        };
+        format!("(let [{}] {})", before, body)
+    }
+}
+
+/// Runs `main` with every contract checked: its result as source text, or
+/// the kind of the error.
+fn run(src: &str) -> Result<String, String> {
+    let (forms, spans) = parse_all_spanned(src).unwrap_or_else(|e| panic!("{}\n{}", e.to_sexp(), src));
+    let m = lower(&forms, &spans).unwrap_or_else(|e| panic!("{}\n{}", e.to_sexp(), src));
+    let prog = Program::new(&m, &Checks::new(&m, Mode::Runtime, None));
+    let r = Interp::new(&prog, false).call_main();
+    r.map(|v| prog.show(&v)).map_err(|e| e.kind.to_string())
+}
+
+/// Whether every VC of the program is proved.
+fn all_proved(src: &str, z3: &Z3) -> bool {
+    let (forms, spans) = parse_all_spanned(src).unwrap();
+    let m = lower(&forms, &spans).unwrap();
+    let ty = warrant::types::check(&m)
+        .unwrap_or_else(|e| panic!("generated an ill-typed program: {:?}\n{}", e.iter().map(|d| d.to_sexp()).collect::<Vec<_>>(), src));
+    verify::discharge(warrant::vc::generate(&m, &ty), z3, None, 1).iter().all(|v| v.status == Status::Proved)
+}
+
+/// `f` of every item, in order, on all cores.
+fn on_all_cores<I: Send, O: Send>(items: Vec<I>, f: impl Fn(I) -> O + Sync) -> Vec<O> {
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut out: Vec<Option<O>> = items.iter().map(|_| None).collect();
+    let (queue, results) = (Mutex::new(items.into_iter().enumerate()), Mutex::new(&mut out));
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let Some((i, item)) = queue.lock().unwrap().next() else { return };
+                let r = f(item);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    out.into_iter().map(|r| r.expect("a worker took every item")).collect()
+}
+
+const PARAMS: [(&str, T); 5] = [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs)];
+
+struct Case {
+    ret: T,
+    body: String,
+    args: Vec<String>,
+    /// `requires` that fix most of the parameters to `args`.
+    pins: String,
+}
+
+fn case(seed: u64) -> Case {
+    // Neighboring seeds give xorshift nearly the same first numbers.
+    let mut g = Gen { r: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: PARAMS.to_vec() };
+    let mut pins = String::new();
+    let mut args = Vec::new();
+    for (name, t) in PARAMS {
+        let Some(elem) = t.elem() else {
+            let v = g.lit(t);
+            if !g.r.one_in(6) {
+                pins += &format!(" (= {} {})", name, v);
+            }
+            args.push(v);
+            continue;
+        };
+        let items: Vec<String> = (0..g.r.below(4)).map(|_| g.lit(elem)).collect();
+        if !g.r.one_in(6) {
+            pins += &format!(" (= (len {}) {})", name, items.len());
+            for (i, v) in items.iter().enumerate() {
+                pins += &format!(" (= (get {} {}) {})", name, i, v);
+            }
+        }
+        args.push(format!("[{}]", items.join(" ")));
+    }
+    let (ret, body) = if g.r.one_in(4) {
+        let ret = if g.r.one_in(3) { T::Ints } else { T::Bool };
+        (ret, g.nested(ret))
+    } else {
+        let ret = T::ALL[g.r.below(6)];
+        (ret, g.expr(ret, 3))
+    };
+    Case { ret, body, args, pins }
+}
+
+/// The vector `v`, as source text, with element number `n` changed.
+fn near_miss(v: &str, n: u64) -> Option<String> {
+    let (mut forms, _) = parse_all_spanned(v).unwrap();
+    let Some(Sexp::Vector(items)) = forms.first_mut() else { return None };
+    let at = n.checked_rem(items.len() as u64)? as usize;
+    match &mut items[at] {
+        Sexp::Int(n) => *n ^= 1,
+        Sexp::Bool(b) => *b = !*b,
+        Sexp::Str(s) => s.push('a'),
+        other => panic!("no such element: {:?}", other),
+    }
+    Some(flat(&forms[0]))
+}
+
+impl Case {
+    fn f(&self, ensures: &str) -> String {
+        let ps: Vec<String> = PARAMS.iter().map(|(n, t)| format!("{} : {}", n, t.src())).collect();
+        format!(
+            "{}(defn f [{}] -> {}\n  (:requires true{})\n  (:ensures {})\n  {})\n",
+            HELPERS,
+            ps.join(" "),
+            self.ret.src(),
+            self.pins,
+            ensures,
+            self.body
+        )
+    }
+    fn result(&self) -> Result<String, String> {
+        run(&format!("{}(defn main [] -> {} (f {}))\n", self.f("true"), self.ret.src(), self.args.join(" ")))
+    }
+}
+
+/// What the solver made of one case.
+#[derive(PartialEq)]
+enum Outcome {
+    /// It proved the result the program gives, and not that it differs.
+    Agrees,
+    /// It proved neither.
+    Open,
+    /// The program fails, and some VC says so.
+    Fails,
+}
+
+/// The number of generated programs. More find more, for a longer run.
+const CASES: u64 = 1000;
+
+#[test]
+fn no_result_but_the_one_at_run_time_is_proved() {
+    let Some(z3) = Z3::find_for_test(300) else { return };
+    let outcomes = on_all_cores((1..=CASES).collect(), |seed| {
+        let c = case(seed);
+        match c.result() {
+            Err(kind) => {
+                let src = c.f("true");
+                assert!(!all_proved(&src, &z3), "case {}: proved, yet (f {}) fails with {}:\n{}", seed, c.args.join(" "), kind, src);
+                Outcome::Fails
+            }
+            Ok(v) => {
+                let near = near_miss(&v, seed).map(|w| format!("(= result {})", w));
+                for claim in [format!("(not (= result {}))", v)].into_iter().chain(near) {
+                    let wrong = c.f(&claim);
+                    assert!(!all_proved(&wrong, &z3), "case {}: proved, yet (f {}) is {}:\n{}", seed, c.args.join(" "), v, wrong);
+                }
+                if all_proved(&c.f(&format!("(= result {})", v)), &z3) {
+                    Outcome::Agrees
+                } else {
+                    Outcome::Open
+                }
+            }
+        }
+    });
+    let count = |o: Outcome| outcomes.iter().filter(|x| **x == o).count() as u64;
+    let (agrees, open, fails) = (count(Outcome::Agrees), count(Outcome::Open), count(Outcome::Fails));
+    eprintln!("agrees {} open {} fails {}", agrees, open, fails);
+    // Where the solver cannot tell the right result, it could not prove a
+    // wrong one either, so only the cases that agree test the encoding.
+    assert!(agrees >= CASES / 3 && fails >= CASES / 100, "agrees {} open {} fails {}", agrees, open, fails);
+}
+
+/// Every pair, as a random program rarely compares the two that matter.
+#[test]
+fn strings_are_equal_to_the_solver_as_at_run_time() {
+    let Some(z3) = Z3::find_for_test(2000) else { return };
+    let pairs: Vec<(&str, &str)> = STRS.iter().flat_map(|a| STRS.iter().map(|b| (*a, *b))).collect();
+    on_all_cores(pairs, |(a, b)| {
+        let claim = |equal: bool| {
+            let (l, r) = (quote_str(a), quote_str(b));
+            format!("(defn f [] -> Bool (:ensures (= result {})) (= {} {}))\n", equal, l, r)
+        };
+        let same = run(&format!("{}(defn main [] -> Bool (f))\n", claim(a == b)));
+        assert_eq!(same.as_deref(), Ok(if a == b { "true" } else { "false" }));
+        assert!(!all_proved(&claim(a != b), &z3), "proved: {}", claim(a != b));
+        // Z3 cannot hold a character above U+2FFFF, so nothing is known of it.
+        let known = [a, b].iter().all(|s| s.chars().all(|c| c <= warrant::smt::MAX_CHAR));
+        assert_eq!(all_proved(&claim(a == b), &z3), known, "{}", claim(a == b));
+    });
+}
+
+/// Places in a vector of 4 or more elements, in strictly rising order.
+const CUTS: &[&str] = &["0", "1", "(/ (len xs) 2)", "(- (len xs) 1)", "(len xs)"];
+
+/// A part of `xs`: a slice, or the `rest` or a slice of one.
+fn part(r: &mut Rng) -> String {
+    let lo = r.below(CUTS.len() - 1);
+    let hi = lo + 1 + r.below(CUTS.len() - 1 - lo);
+    let slice = format!("(slice xs {} {})", CUTS[lo], CUTS[hi]);
+    match r.below(6) {
+        0 => format!("(rest {})", slice),
+        1 => format!("(slice {s} 1 (len {s}))", s = slice),
+        2 => "(rest xs)".into(),
+        3 => "xs".into(),
+        _ => slice,
+    }
+}
+
+/// Claims about every element of one part of a vector from claims about
+/// others: the reasoning of divide and conquer (D50). Whether one holds
+/// depends on whether the parts cover it, so an index off by one shows.
+#[test]
+fn proved_claims_about_parts_of_a_vector_hold_at_run_time() {
+    let Some(z3) = Z3::find_for_test(500) else { return };
+    let results = on_all_cores((1..=400u64).collect(), |seed| {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let of_each = r.pick(&["(< x c)", "(>= x c)", "(= (mod x 2) 0)", "(<= x (get xs 0))", "(or (< x c) (= x (get xs 1)))"]);
+        let claim = |part: &str| format!("(all? (fn [x] {}) {})", of_each, part);
+        let (given, wanted) = if r.one_in(4) {
+            (vec![format!("(sorted? {})", part(&mut r))], format!("(sorted? {})", part(&mut r)))
+        } else {
+            let given = (0..1 + r.below(2)).map(|_| claim(&part(&mut r))).collect();
+            (given, claim(&part(&mut r)))
+        };
+        let given = format!("(>= (len xs) 4) {}", given.join(" "));
+        let src = format!("(defn f [xs : (Vec i64) c : i64] -> Bool\n  (:requires {})\n  (:ensures result)\n  {})\n", given, wanted);
+        if !all_proved(&src, &z3) {
+            return None;
+        }
+        // Few values, so that the claims often hold.
+        let mut met = 0;
+        for _ in 0..60 {
+            let xs: Vec<String> = (0..4 + r.below(4)).map(|_| r.int(1).to_string()).collect();
+            let input = format!("xs [{}] c {}", xs.join(" "), r.int(2));
+            let main = format!("(defn main [] -> Bool (let [{}] (if (and {}) (f xs c) false)))\n", input, given);
+            match run(&format!("{}{}", src, main)) {
+                Ok(v) => met += usize::from(v == "true"),
+                Err(kind) => panic!("case {}: proved, yet it fails with {} for {}:\n{}", seed, kind, input, src),
+            }
+        }
+        Some(met)
+    });
+    let proved = results.iter().flatten().count();
+    let exercised = results.iter().flatten().filter(|met| **met > 0).count();
+    eprintln!("proved {} of {}, {} on an input that meets the requires", proved, results.len(), exercised);
+    assert!(exercised >= 100 && results.len() - proved >= 100, "proved {} exercised {}", proved, exercised);
+}

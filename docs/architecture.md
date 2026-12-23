@@ -51,6 +51,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `tests/cli.rs` | バイナリを動かす出力形式・終了コードのテスト |
 | `tests/properties.rs` | ランダムな正規形の往復、フロントエンドが panic しないこと |
 | `tests/soundness.rs` | proved な関数が実行時に失敗しないことの差分テスト（z3 が必要） |
+| `tests/encoding.rs` | 文字列、ベクタ、量化子の SMT の符号化の差分テスト。実行時と違う結果が証明されないこと（z3 が必要） |
 | `tests/runtime_diff.rs` | IR のランタイムの差分テスト。1スレッドと4スレッドの値、エラー、プロファイラのカウンタを、M1 のインタプリタが一致を確かめた期待値 `tests/runtime_diff.golden` と比べる（M2-7） |
 | `tests/agent_loop.rs` | `scripts/agent-loop` を、偽のエージェント、判定、ビルドで動かすテストと、`docs/agent-guide.md` の例の証明 |
 | `tests/judge_impls.rs` | 必須のチェック `judge` の `scripts/judge-impls` を、偽の `warrant` で動かすテスト |

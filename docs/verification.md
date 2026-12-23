@@ -58,8 +58,9 @@ when its code is gone or a test now catches the mistake on its own.
 - Check: Run the tests with z3 on PATH; `scripts/verify` says when it was
   not. Names and strings must map to SMT one to one, and a proof result may
   come only from the solver or the user's own cache. Add a program to
-  `tests/soundness.rs`, `tests/cli.rs` or `tests/bypass.rs` that a wrong
-  encoding would prove.
+  `tests/soundness.rs`, `tests/encoding.rs`, `tests/cli.rs` or
+  `tests/bypass.rs` that a wrong encoding would prove. Teach the generator
+  in `tests/encoding.rs` a new builtin.
 - Incidents: `d9b1d68` (backslashes and `|` in names proved wrong
   contracts), `d08c809` (a cache shipped with the source was trusted),
   M3-5 (Z3 read a character above U+2FFFF as the text of its escape),

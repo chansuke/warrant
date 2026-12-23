@@ -10,7 +10,7 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Lowering and name resolution | `check`, `run`, `bench` (builtin names are reserved, D41) | `ast.rs` | `ast.rs`, `tests/cli.rs` |
 | Type checking | `check`, `run`, `bench` (`--no-typecheck` skips) | `types.rs` | `types.rs`, `tests/cli.rs` |
 | Effect checking | `check`, `run`, `bench` | `effects.rs`, and at run time `rt.rs` | `effects.rs`, `tests/m0.rs` |
-| Contract proofs | `check` | `vc.rs`, `smt.rs`, `solver.rs`, `verify.rs` | `vc.rs`, `tests/soundness.rs` |
+| Contract proofs | `check` | `vc.rs`, `smt.rs`, `solver.rs`, `verify.rs` | `vc.rs`, `tests/soundness.rs`, `tests/encoding.rs` |
 | Termination proofs | `check` (`:decreases`, D36) | `vc.rs` (`recursive_sites`, `VcKind::Decreases`), `verify::termination`, `ast::CallGraph` | `tests/cli.rs`, `vc.rs` |
 | Parallel discharge | `--jobs` | `verify::discharge` | `formal/tla/Discharge.tla` |
 | Proof cache | `--no-cache`, `--cache-dir` | `cache.rs` | `cache.rs`, `tests/cli.rs`, `formal/tla/MCProofCache.tla` |
