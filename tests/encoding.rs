@@ -29,6 +29,9 @@ impl Rng {
     fn pick<'a, T: ?Sized>(&mut self, xs: &[&'a T]) -> &'a T {
         xs[self.below(xs.len())]
     }
+    fn ty(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
     /// Uniform in `-bound..=bound`.
     fn int(&mut self, bound: i64) -> i64 {
         self.below(2 * bound as usize + 1) as i64 - bound
@@ -44,11 +47,12 @@ enum T {
     Ints,
     Bools,
     Strs,
+    Rows,
 }
 
 impl T {
-    const SCALARS: [T; 3] = [T::Int, T::Bool, T::Str];
-    const ALL: [T; 6] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs];
+    const ELEMS: [T; 4] = [T::Int, T::Bool, T::Str, T::Ints];
+    const ALL: [T; 7] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs, T::Rows];
 
     fn src(self) -> &'static str {
         match self {
@@ -58,18 +62,34 @@ impl T {
             T::Ints => "(Vec i64)",
             T::Bools => "(Vec Bool)",
             T::Strs => "(Vec Str)",
+            T::Rows => "(Vec (Vec i64))",
         }
     }
+    /// The type of a vector of these, for an element type in `ELEMS`.
     fn vec(self) -> T {
         match self {
             T::Int => T::Ints,
             T::Bool => T::Bools,
-            _ => T::Strs,
+            T::Str => T::Strs,
+            T::Ints => T::Rows,
+            T::Bools | T::Strs | T::Rows => panic!("no vector of {:?} here", self),
         }
     }
     /// The element type of a vector.
     fn elem(self) -> Option<T> {
-        T::SCALARS.into_iter().find(|t| t.vec() == self && *t != self)
+        T::ELEMS.into_iter().find(|t| t.vec() == self)
+    }
+    /// A literal whose type can be inferred from itself.
+    fn sample(self) -> &'static str {
+        match self {
+            T::Int => "0",
+            T::Bool => "true",
+            T::Str => "\"\"",
+            T::Ints => "[0]",
+            T::Bools => "[true]",
+            T::Strs => "[\"\"]",
+            T::Rows => "[[0]]",
+        }
     }
 }
 
@@ -84,6 +104,7 @@ const NAMES: &[&str] = &["x", "y", "v", "xs", "n"];
 const HELPERS: &str = "(defn same [v : (Vec i64)] -> (Vec i64) (:ensures (= result v)) v)
 (defn size [v : (Vec i64)] -> i64 (:ensures (= result (len v))) (len v))
 (defn pos [a : i64] -> i64 (:requires (> a 0)) (:ensures (= result a)) a)
+(defn same-rows [v : (Vec (Vec i64))] -> (Vec (Vec i64)) (:ensures (= result v)) v)
 ";
 
 struct Gen {
@@ -111,8 +132,8 @@ impl Gen {
         if vars.is_empty() || self.r.one_in(4) {
             let lit = self.lit(t);
             return match t.elem() {
-                // The type of `[]` cannot be inferred everywhere.
-                Some(elem) if lit == "[]" => format!("(slice [{}] 0 0)", self.lit(elem)),
+                // The type of `[]` or `[[] []]` cannot be inferred everywhere.
+                Some(elem) if lit.chars().all(|c| "[] ".contains(c)) => format!("(concat {} (slice [{}] 0 0))", lit, elem.sample()),
                 _ => lit,
             };
         }
@@ -157,22 +178,27 @@ impl Gen {
         match self.r.below(8) {
             0 => format!("(if {} {} {})", self.expr(T::Bool, d), self.expr(t, d), self.expr(t, d)),
             1 => {
-                let of = T::ALL[self.r.below(6)];
+                let of = self.r.ty(&T::ALL);
                 let v = self.expr(of, d);
                 let (name, body) = self.with(of, |g, _| g.expr(t, d));
                 format!("(let [{} {}] {})", name, v, body)
             }
             _ => match t {
-                T::Ints | T::Bools | T::Strs => self.vector(t, d),
-                _ if self.r.one_in(3) => self.guarded(t.vec(), d, |g, v| {
-                    let (i, other) = (g.expr(T::Int, d.min(1)), g.leaf(t));
-                    (format!("(and (<= 0 {i}) (< {i} (len {v})))", i = i, v = v), format!("(get {} {})", v, i), other)
-                }),
+                T::Ints if self.r.one_in(5) => self.get(t, d),
+                T::Ints | T::Bools | T::Strs | T::Rows => self.vector(t, d),
+                _ if self.r.one_in(3) => self.get(t, d),
                 T::Int => self.int(d),
                 T::Bool => self.bool(d),
-                _ => self.leaf(t),
+                T::Str => self.leaf(t),
             },
         }
+    }
+
+    fn get(&mut self, t: T, d: u32) -> String {
+        self.guarded(t.vec(), d, |g, v| {
+            let (i, other) = (g.expr(T::Int, d.min(1)), g.leaf(t));
+            (format!("(and (<= 0 {i}) (< {i} (len {v})))", i = i, v = v), format!("(get {} {})", v, i), other)
+        })
     }
 
     fn int(&mut self, d: u32) -> String {
@@ -190,7 +216,7 @@ impl Gen {
             3 => format!("(size {})", self.expr(T::Ints, d)),
             4 => format!("(fold (fn [a : i64 b : i64] (+ a b)) 0 {})", self.expr(T::Ints, d)),
             _ => {
-                let of = T::SCALARS[self.r.below(3)].vec();
+                let of = self.r.ty(&T::ELEMS).vec();
                 format!("(len {})", self.expr(of, d))
             }
         }
@@ -203,7 +229,7 @@ impl Gen {
                 format!("({} {} {})", op, self.expr(T::Int, d), self.expr(T::Int, d))
             }
             1 | 2 => {
-                let of = T::ALL[self.r.below(6)];
+                let of = self.r.ty(&T::ALL);
                 format!("(= {} {})", self.expr(of, d), self.expr(of, d))
             }
             3 => format!("(not {})", self.expr(T::Bool, d)),
@@ -214,7 +240,7 @@ impl Gen {
             5 => format!("(sorted? {})", self.expr(T::Ints, d)),
             6 => format!("(perm? {} {})", self.expr(T::Ints, d), self.expr(T::Ints, d)),
             _ => {
-                let of = T::SCALARS[self.r.below(3)];
+                let of = self.r.ty(&T::ELEMS);
                 format!("(all? {} {})", self.lambda(of, T::Bool, d), self.expr(of.vec(), d))
             }
         }
@@ -234,12 +260,13 @@ impl Gen {
                 (guard, format!("(slice {} {} {})", v, lo, hi), v.to_string())
             }),
             6 => {
-                let from = T::SCALARS[self.r.below(3)];
+                let from = self.r.ty(&T::ELEMS);
                 format!("(map {} {})", self.lambda(from, elem, d), self.expr(from.vec(), d))
             }
             7 => format!("(filter {} {})", self.lambda(elem, T::Bool, d), self.expr(t, d)),
             _ if t == T::Ints && self.r.one_in(2) => format!("(range {})", self.r.below(5)),
             _ if t == T::Ints => format!("(same {})", self.expr(t, d)),
+            _ if t == T::Rows => format!("(same-rows {})", self.expr(t, d)),
             _ => self.leaf(t),
         }
     }
@@ -305,7 +332,7 @@ fn on_all_cores<I: Send, O: Send>(items: Vec<I>, f: impl Fn(I) -> O + Sync) -> V
     out.into_iter().map(|r| r.expect("a worker took every item")).collect()
 }
 
-const PARAMS: [(&str, T); 5] = [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs)];
+const PARAMS: [(&str, T); 6] = [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs), ("rows", T::Rows)];
 
 struct Case {
     ret: T,
@@ -342,7 +369,7 @@ fn case(seed: u64) -> Case {
         let ret = if g.r.one_in(3) { T::Ints } else { T::Bool };
         (ret, g.nested(ret))
     } else {
-        let ret = T::ALL[g.r.below(6)];
+        let ret = g.r.ty(&T::ALL);
         (ret, g.expr(ret, 3))
     };
     Case { ret, body, args, pins }
@@ -357,6 +384,8 @@ fn near_miss(v: &str, n: u64) -> Option<String> {
         Sexp::Int(n) => *n ^= 1,
         Sexp::Bool(b) => *b = !*b,
         Sexp::Str(s) => s.push('a'),
+        Sexp::Vector(row) if row.is_empty() => row.push(Sexp::Int(0)),
+        Sexp::Vector(row) => drop(row.pop()),
         other => panic!("no such element: {:?}", other),
     }
     Some(flat(&forms[0]))
@@ -471,23 +500,30 @@ fn proved_claims_about_parts_of_a_vector_hold_at_run_time() {
     let Some(z3) = Z3::find_for_test(500) else { return };
     let results = on_all_cores((1..=400u64).collect(), |seed| {
         let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let of_each = r.pick(&["(< x c)", "(>= x c)", "(= (mod x 2) 0)", "(<= x (get xs 0))", "(or (< x c) (= x (get xs 1)))"]);
+        let of = if seed % 4 == 0 { T::Rows } else { T::Ints };
+        let of_each = if of == T::Rows {
+            r.pick(&["(< (len x) c)", "(= x (get xs 0))", "(all? (fn [y] (<= y c)) x)"])
+        } else {
+            r.pick(&["(< x c)", "(>= x c)", "(= (mod x 2) 0)", "(<= x (get xs 0))", "(or (< x c) (= x (get xs 1)))"])
+        };
         let claim = |part: &str| format!("(all? (fn [x] {}) {})", of_each, part);
-        let (given, wanted) = if r.one_in(4) {
+        let (given, wanted) = if of == T::Ints && r.one_in(4) {
             (vec![format!("(sorted? {})", part(&mut r))], format!("(sorted? {})", part(&mut r)))
         } else {
             let given = (0..1 + r.below(2)).map(|_| claim(&part(&mut r))).collect();
             (given, claim(&part(&mut r)))
         };
         let given = format!("(>= (len xs) 4) {}", given.join(" "));
-        let src = format!("(defn f [xs : (Vec i64) c : i64] -> Bool\n  (:requires {})\n  (:ensures result)\n  {})\n", given, wanted);
+        let src = format!("(defn f [xs : {} c : i64] -> Bool\n  (:requires {})\n  (:ensures result)\n  {})\n", of.src(), given, wanted);
         if !all_proved(&src, &z3) {
             return None;
         }
         // Few values, so that the claims often hold.
         let mut met = 0;
         for _ in 0..60 {
-            let xs: Vec<String> = (0..4 + r.below(4)).map(|_| r.int(1).to_string()).collect();
+            let mut item = || if of == T::Rows { r.pick(&["[]", "[0]", "[1]", "[0 1]"]).to_string() } else { r.int(1).to_string() };
+            let n = 4 + seed as usize % 4;
+            let xs: Vec<String> = (0..n).map(|_| item()).collect();
             let input = format!("xs [{}] c {}", xs.join(" "), r.int(2));
             let main = format!("(defn main [] -> Bool (let [{}] (if (and {}) (f xs c) false)))\n", input, given);
             match run(&format!("{}{}", src, main)) {

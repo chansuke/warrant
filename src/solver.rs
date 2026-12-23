@@ -193,7 +193,7 @@ impl Z3 {
         let len: i64 = atom_value(&s.value(&format!("(len-{} {})", suffix, term))?).parse().unwrap_or(0);
         let mut items = Vec::new();
         for i in 0..len.clamp(0, MAX_SHOWN) {
-            items.push(atom_value(&s.value(&format!("(select (arr-{} {}) {})", suffix, term, i))?));
+            items.push(self.render(s, &format!("(select (arr-{} {}) {})", suffix, term, i), elem)?);
         }
         if len > MAX_SHOWN {
             items.push(format!("... :len {}", len));

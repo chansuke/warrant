@@ -4,26 +4,59 @@
 
 use crate::types::Ty;
 
-/// Datatype suffix for `(Vec elem)`: `VI` for i64, `VB` for Bool, `VS` for Str.
-/// Nested vectors and vectors of functions are not encoded in M1.
-pub fn vec_sort(elem: &Ty) -> Option<&'static str> {
+/// Datatype suffix for `(Vec elem)`: `VI` for i64, `VB` for Bool, `VS` for
+/// Str, and `V` before the element's own for a vector of vectors. Vectors of
+/// functions have no encoding.
+pub fn vec_sort(elem: &Ty) -> Option<String> {
     match elem {
-        Ty::I64 => Some("VI"),
-        Ty::Bool => Some("VB"),
-        Ty::Str => Some("VS"),
-        _ => None,
+        Ty::I64 => Some("VI".into()),
+        Ty::Bool => Some("VB".into()),
+        Ty::Str => Some("VS".into()),
+        Ty::Vec(e) => Some(format!("V{}", vec_sort(e)?)),
+        Ty::Fn(..) | Ty::Var(_) => None,
     }
 }
 
 /// The SMT sort of a Warrant type, when it has one.
-pub fn sort(t: &Ty) -> Option<&'static str> {
+pub fn sort(t: &Ty) -> Option<String> {
     match t {
-        Ty::I64 => Some("Int"),
-        Ty::Bool => Some("Bool"),
-        Ty::Str => Some("String"),
+        Ty::I64 => Some("Int".into()),
+        Ty::Bool => Some("Bool".into()),
+        Ty::Str => Some("String".into()),
         Ty::Vec(e) => vec_sort(e),
-        _ => None,
+        Ty::Fn(..) | Ty::Var(_) => None,
     }
+}
+
+/// Some value of a type that has a sort.
+pub fn default_value(t: &Ty) -> Option<String> {
+    Some(match t {
+        Ty::I64 => "0".into(),
+        Ty::Bool => "false".into(),
+        Ty::Str => "\"\"".into(),
+        Ty::Vec(e) => format!("(mk-{} {} 0)", vec_sort(e)?, default_array(e)?),
+        Ty::Fn(..) | Ty::Var(_) => return None,
+    })
+}
+
+/// An array holding `default_value` of the element type everywhere.
+pub fn default_array(elem: &Ty) -> Option<String> {
+    Some(format!("((as const (Array Int {})) {})", sort(elem)?, default_value(elem)?))
+}
+
+/// The datatype and the equality of a vector of vectors whose elements have
+/// the suffix `inner`. `PRELUDE` has those of the other vectors, in the same
+/// form. Elements are compared with `eq-`, never with `=`: `=` also compares
+/// what an array holds outside the vector.
+pub fn nested_vec_decl(inner: &str) -> String {
+    format!(
+        "(declare-datatype V{e} ((mk-V{e} (arr-V{e} (Array Int {e})) (len-V{e} Int))))
+(define-fun eq-V{e} ((a V{e}) (b V{e})) Bool
+  (and (= (len-V{e} a) (len-V{e} b))
+       (forall ((i Int)) (=> (and (<= 0 i) (< i (len-V{e} a))) (eq-{e} (select (arr-V{e} a) i) (select (arr-V{e} b) i))))))
+",
+        e = inner
+    )
 }
 
 pub const I64_MIN: &str = "(- 9223372036854775808)";
