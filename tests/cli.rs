@@ -544,6 +544,51 @@ fn spec_diff_blocks_weakened_contracts_and_lists_body_changes() {
     assert_eq!(o.code, 2);
 }
 
+/// Everything in a spec file is what a human approved, so a changed body
+/// there (the harness, or fixed code a contract calls) weakens the spec.
+#[test]
+fn spec_diff_compares_spec_files() {
+    let base = std::fs::read_to_string("examples/msort.spec.wrt").unwrap();
+    let old = source("sd_old.spec.wrt", &base);
+    let diff = |name: &str, new: &str, opts: &[&str]| {
+        assert_ne!(new, base, "{}: the edit changed nothing", name);
+        let new = source(name, new);
+        warrant(&[&["spec-diff", old.as_str(), new.as_str()], opts].concat())
+    };
+
+    let o = warrant(&["spec-diff", &old, &old]);
+    assert_eq!((o.code, o.stdout.contains("(spec)\n  (impl)\n  (status ok))")), (0, true), "{}", o.stdout);
+
+    let o = diff("sd_dropped.spec.wrt", &base.replace("(sorted? result) ", ""), &[]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(msort :clause ensures :change removed :verdict weakened :old (sorted? result))"), "{}", o.stdout);
+
+    // A smaller input makes the same budget easier to meet.
+    let o = diff("sd_harness.spec.wrt", &base.replace("(gen 100000 42)", "(gen 10 42)"), &["--no-smt"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(spec\n    (main :clause body :change changed :verdict weakened))\n  (impl)"), "{}", o.stdout);
+
+    let o = diff("sd_comment.spec.wrt", &format!("; a comment\n{}", base), &[]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+
+    // The Wisp view of a spec is a spec file too.
+    let wisp = source("sd_old.spec.wisp", &warrant_text(&["fmt", &old, "--to", "wisp"]));
+    let o = warrant(&["spec-diff", &old, &wisp]);
+    assert_eq!((o.code, o.stdout.contains("(status ok)")), (0, true), "{}", o.stdout);
+
+    // Any other file still needs its bodies.
+    let o = warrant(&["spec-diff", &old, &source("sd_not_a_spec.wrt", &base)]);
+    assert_eq!((o.code, o.stdout.contains("defn msort has no body")), (2, true), "{}", o.stdout);
+}
+
+/// The stdout of a command that prints a program in the Wisp view, which is
+/// not an S-expression.
+fn warrant_text(args: &[&str]) -> String {
+    let o = Command::new(env!("CARGO_BIN_EXE_warrant")).args(args).output().expect("run warrant");
+    assert!(o.status.success(), "{:?}", args);
+    String::from_utf8(o.stdout).unwrap()
+}
+
 #[test]
 fn absurdly_deep_input_is_a_parse_error_not_a_crash() {
     let n = 1_000_000;

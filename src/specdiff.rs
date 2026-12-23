@@ -3,7 +3,7 @@
 //! through: a dropped or changed `:ensures`, a new or changed `:requires`,
 //! wider `:effects`, a looser `:budget`, a changed signature, a removed
 //! function. Changes to bodies and `:decreases` are listed apart; those an
-//! agent may merge.
+//! agent may merge. In a spec file a changed body is flagged too.
 //!
 //! When the pre/postconditions changed, a solver may show the new contract
 //! refines the old one (old requires => new requires, and old requires and
@@ -39,7 +39,8 @@ impl Verdict {
 #[derive(Debug, PartialEq)]
 pub struct SpecChange {
     pub fn_name: String,
-    /// `ensures`, `requires`, `effects`, `budget`, `signature`, `defn`
+    /// `ensures`, `requires`, `effects`, `budget`, `signature`, `defn`, and
+    /// `body` in a spec file
     pub clause: &'static str,
     /// `added`, `removed`, `expanded`, `narrowed`, `loosened`, `tightened`, `changed`
     pub change: &'static str,
@@ -92,7 +93,19 @@ fn signature(d: &FnDecl) -> String {
     format!("[{}] -> {}", ps.join(" "), d.ret.to_sexp())
 }
 
+/// Compares two versions of a program, whose bodies are the implementation.
 pub fn diff(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
+    compare(old, new, solver, false)
+}
+
+/// Compares two versions of a spec file (D51). A body there is fixed code a
+/// human approved: the harness, its input, or what a contract calls.
+/// Nothing shows that another body asks for as much, so a change weakens.
+pub fn diff_specs(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
+    compare(old, new, solver, true)
+}
+
+fn compare(old: &Module, new: &Module, solver: Option<&dyn Solver>, fixed_bodies: bool) -> Diff {
     let mut spec = Vec::new();
     let mut bodies = Vec::new();
     let mut measures = Vec::new();
@@ -109,7 +122,16 @@ pub fn diff(old: &Module, new: &Module, solver: Option<&dyn Solver>) -> Diff {
             continue;
         };
         if n.body_src != o.body_src {
-            bodies.push(n.name.clone());
+            if fixed_bodies {
+                let how = match (o.is_obligation(), n.is_obligation()) {
+                    (true, _) => "added",
+                    (_, true) => "removed",
+                    _ => "changed",
+                };
+                spec.push(change(name, "body", how, Verdict::Weakened, String::new()));
+            } else {
+                bodies.push(n.name.clone());
+            }
         }
         let measure = |d: &FnDecl| d.spec.decreases.as_ref().map(|c| c.src.clone());
         if measure(o) != measure(n) {
@@ -198,7 +220,9 @@ fn refines(old: &FnDecl, new: &Module, solver: &dyn Solver) -> bool {
     defn.push(Sexp::List(std::iter::once(sym(&old.name)).chain(old.params.iter().map(|p| sym(&p.name))).collect()));
     let forms: Vec<Sexp> = new.fns.iter().map(|d| d.source.clone()).chain([Sexp::List(defn)]).collect();
     let spans: Vec<SpanTree> = forms.iter().map(SpanTree::synthetic).collect();
-    let Ok(m) = crate::ast::lower(&forms, &spans) else { return false };
+    // Obligations of a spec file have no body. A program's `defn`s all have
+    // one: its own `lower` made sure.
+    let Ok(m) = crate::ast::lower_spec(&forms, &spans) else { return false };
     let Ok(ty) = crate::types::check(&m) else { return false };
     let goals: Vec<_> = crate::vc::generate(&m, &ty)
         .into_iter()
@@ -217,7 +241,7 @@ fn refines(old: &FnDecl, new: &Module, solver: &dyn Solver) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::lower;
+    use crate::ast::{lower, lower_spec};
     use crate::sexp::parse_all_spanned;
     use crate::solver::Z3;
 
@@ -311,5 +335,47 @@ mod tests {
         assert!(diff(&module(BASE), &module(&weaker), Some(&z3)).weakened());
         let narrower_input = BASE.replace("(> x 0)", "(> x 5)");
         assert!(diff(&module(BASE), &module(&narrower_input), Some(&z3)).weakened());
+    }
+
+    /// An obligation whose contract calls fixed code, and the harness.
+    const SPEC: &str = "(defn small? [x : i64] -> Bool (:effects []) (:ensures (= result (< x 9))) (< x 9))
+        (defn f [x : i64] -> i64 (:effects []) (:requires (> x 0)) (:ensures (> result 0) (small? result)))
+        (defn main [] -> i64 (:effects []) (:budget (wall-ms 50)) (f 1))";
+
+    fn spec_module(src: &str) -> Module {
+        let (f, s) = parse_all_spanned(src).unwrap();
+        lower_spec(&f, &s).unwrap()
+    }
+
+    #[test]
+    fn a_changed_body_in_a_spec_file_weakens_it() {
+        for (from, to, want) in [
+            ("(< x 9))\n", "(> 9 x))\n", "small? changed"),
+            ("(f 1)", "1", "main changed"),
+            (" (< x 9))\n", ")\n", "small? removed"),
+            ("(small? result)))", "(small? result)) 1)", "f added"),
+        ] {
+            let new = SPEC.replace(from, to);
+            assert_ne!(new, SPEC);
+            let d = diff_specs(&spec_module(SPEC), &spec_module(&new), None);
+            let bodies: Vec<String> = d.spec.iter().filter(|c| c.clause == "body").map(|c| format!("{} {}", c.fn_name, c.change)).collect();
+            assert_eq!(bodies, [want]);
+            assert!(d.weakened() && d.bodies.is_empty(), "{}", d.to_sexp("a", "b"));
+        }
+        assert!(diff_specs(&spec_module(SPEC), &spec_module(SPEC), None).spec.is_empty());
+    }
+
+    #[test]
+    fn the_solver_compares_the_contracts_of_obligations() {
+        let Some(z3) = Z3::find_for_test(5000) else { return };
+        let of = |from: &str, to: &str| {
+            let new = SPEC.replace(from, to);
+            assert_ne!(new, SPEC);
+            diff_specs(&spec_module(SPEC), &spec_module(&new), Some(&z3))
+        };
+        let refined = of("(> result 0)", "(> result 1)");
+        assert!(!refined.weakened() && refined.spec.iter().any(|c| c.verdict == Verdict::Refined), "{}", refined.to_sexp("a", "b"));
+        assert!(of("(> result 0)", "(>= result 0)").weakened());
+        assert!(of("(> x 0)", "(> x 5)").weakened());
     }
 }

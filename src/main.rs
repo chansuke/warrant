@@ -53,7 +53,8 @@ const USAGE: &str = "usage: warrant <command> FILE [options]
                                                  time main N times; enforce (:budget (wall-ms N)) on main
                                                  --scaling: time 1, 2, 4, ... and N threads in turn;
                                                  the pools stay up together, about 2N threads
-  spec-diff OLD NEW [--no-smt] [--timeout-ms N]  list spec changes; exit 1 if a contract was weakened
+  spec-diff OLD NEW [--no-smt] [--timeout-ms N]  list spec changes; exit 1 if a contract was weakened,
+                                                 or a body changed in a spec file (.spec.wrt, .spec.wisp)
   conform SPEC IMPL [--threads N] [--load-max L] [--attempts N] [--wait-s N]
                                                  judge whether IMPL conforms to the spec file SPEC: exit 0 if so,
                                                  1 if not, 3 over the budget, 4 if the load average stayed above L
@@ -569,7 +570,7 @@ impl Runs {
 fn spec_diff(old_path: &str, new_path: &str, opts: &[String]) -> i32 {
     let mut modules = Vec::new();
     for path in [old_path, new_path] {
-        match read_forms(path).and_then(|src| load(&src, false)) {
+        match read_forms(path).and_then(|src| load(&src, spec::is_spec_path(path))) {
             Ok(m) => modules.push(m),
             Err(c) => return c,
         }
@@ -579,7 +580,8 @@ fn spec_diff(old_path: &str, new_path: &str, opts: &[String]) -> i32 {
         Err(c) => return c,
     };
     let z3 = if flag(opts, "--no-smt") { None } else { Z3::find(timeout_ms) };
-    let d = specdiff::diff(&modules[0], &modules[1], z3.as_ref().map(|z| z as &dyn warrant::solver::Solver));
+    let diff = if [old_path, new_path].into_iter().any(spec::is_spec_path) { specdiff::diff_specs } else { specdiff::diff };
+    let d = diff(&modules[0], &modules[1], z3.as_ref().map(|z| z as &dyn warrant::solver::Solver));
     println!("{}", d.to_sexp(old_path, new_path));
     if d.weakened() {
         1

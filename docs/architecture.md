@@ -81,7 +81,7 @@ target/release/warrant run   examples/msort.wrt --report
 target/release/warrant check examples/msort.wrt            # z3 が PATH にあれば契約を証明する
 target/release/warrant fmt   examples/msort.wrt            # → Wisp 表示
 target/release/warrant bench examples/msort.wrt -n 10      # 既定は --contracts auto
-target/release/warrant spec-diff OLD.wrt NEW.wrt           # 仕様の弱体化があれば終了コード 1
+target/release/warrant spec-diff OLD.wrt NEW.wrt           # 仕様の弱体化があれば終了コード 1。仕様ファイルも比べる（D51）
 scripts/bench-compare.sh main                              # main と交互に bench を取り、退行なら終了コード 1
 scripts/flamegraph.sh examples/msort.wrt out.svg           # perf と inferno が必要
 scripts/profile-breakdown.sh examples/msort.wrt out.svg    # 同。コピー・解放・割り当て・解釈の割合を S式で出す

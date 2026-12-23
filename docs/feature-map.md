@@ -23,5 +23,5 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Conformance | `conform SPEC IMPL` (exit 0, 1, 2, 3 or 4) | `conform.rs`, `main.rs` (`conform`) | `conform.rs`, `tests/cli.rs` |
 | Agent loop | `scripts/agent-loop SPEC` (exit 0, 1, 2, 4 or 101) | `scripts/agent-loop`, `docs/agent-guide.md` | `tests/agent_loop.rs` |
 | Merge judge | `scripts/judge-impls` and `scripts/check-scope` (exit 0, 1 or 2), the required `judge` and `scope` checks (D46) | `scripts/judge-impls`, `scripts/check-scope`, `.github/workflows/ci.yml` (`judge`), `.github/workflows/scope.yml` | `tests/judge_impls.rs`, `tests/check_scope.rs` |
-| Spec diff | `spec-diff` | `specdiff.rs` | `specdiff.rs`, `tests/cli.rs` |
+| Spec diff | `spec-diff` (also of spec files, D51) | `specdiff.rs` | `specdiff.rs`, `tests/cli.rs` |
 | Errors and exit codes | every command | `diag.rs` (`ErrorKind`), `main.rs` | `tests/cli.rs` |
