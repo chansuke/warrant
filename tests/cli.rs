@@ -282,6 +282,14 @@ fn contradictory_facts_do_not_erase_checks() {
                 .to_string(),
             "contract",
         ),
+        // The same over a vector with no SMT encoding.
+        (
+            "map-of-functions",
+            "(defn h [x : i64] -> i64 (:requires false) 1)
+             (defn main [] -> i64 (:ensures (= result 2)) (do (map (fn [g] (h (g 1))) (rest [(fn [y : i64] y)])) 1))"
+                .to_string(),
+            "contract",
+        ),
         (
             "huge-in-callee-ensures",
             format!("(defn f [] -> i64 (:ensures (>= {} 0)) 1) (defn main [] -> i64 (:ensures (= result 2)) (f))", huge),
@@ -1174,7 +1182,7 @@ fn conform_rejects_what_does_not_meet_the_spec() {
         // Nothing calls f, and its contract has the text of the spec.
         ("wrong-body-not-called", &uncalled, imp("(+ x 1))", "x)"), "(issue :kind proof :fn f"),
         ("div-zero-body", PICK_SPEC, imp("(+ x 1))", "(do (/ 1 (- x 7)) (+ x 1)))"), ":vc (div-zero) :status failed :counterexample (x 7)"),
-        ("unsupported", PICK_SPEC, imp("(+ x 1))", "(do (get [[1]] 0) (+ x 1)))"), ":vc (bounds) :status unsupported"),
+        ("unsupported", PICK_SPEC, imp("(+ x 1))", "(do (get [(fn [y] (+ y 0))] 0) (+ x 1)))"), ":vc (bounds) :status unsupported"),
         (
             "loops",
             PICK_SPEC,

@@ -7,7 +7,7 @@
 //! correctness. `:decreases` adds VCs that recursion ends (D36), which
 //! `verify::termination` puts together. `perm?` compares occurrence counts
 //! (`cnt-VI`), defined for each vector operation the first time a `perm?`
-//! needs it. A construct with no encoding (nested vectors) becomes a fresh
+//! needs it. A construct with no encoding (vectors of functions) becomes a fresh
 //! unconstrained constant; assuming something about it constrains nothing
 //! else, so it is sound.
 
@@ -17,7 +17,7 @@ use std::rc::Rc;
 use crate::ast::{CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Type};
 use crate::builtin::Builtin;
 use crate::sexp::Pos;
-use crate::smt::{int_lit, quote_sym, sort, str_lit, vec_sort, COUNTS, I64_MIN, MAX_LEN, PRELUDE};
+use crate::smt::{default_array, int_lit, nested_vec_decl, quote_sym, sort, str_lit, vec_sort, COUNTS, I64_MIN, MAX_LEN, PRELUDE};
 use crate::types::{Ty, TypeInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -254,6 +254,7 @@ impl<'a> Exec<'a> {
             m,
             ty,
             fn_name: d.name.clone(),
+            sorts: Vec::new(),
             decls: Vec::new(),
             facts: Vec::new(),
             fresh: 0,
@@ -354,8 +355,9 @@ enum FnV<'a> {
 
 type Env<'a> = Vec<(String, V<'a>)>;
 
-/// How an i64 vector term was built, so `perm?` can define its occurrence
-/// counts from its operands'. Fields are SMT terms.
+/// How a vector term was built, so `perm?` can define its occurrence counts
+/// from its operands', and `all?` can range over the vector it is a part of.
+/// Fields are SMT terms.
 #[derive(Clone)]
 enum VecOp {
     Concat(String, String),
@@ -374,6 +376,9 @@ struct Exec<'a> {
     m: &'a Module,
     ty: &'a TypeInfo,
     fn_name: String,
+    /// The vector sorts that `PRELUDE` lacks and some term uses, each with
+    /// its declaration, after the sort of its elements.
+    sorts: Vec<(String, String)>,
     decls: Vec<String>,
     /// Assumptions in scope: parameter ranges, path conditions, callee
     /// postconditions.
@@ -414,13 +419,6 @@ struct Exec<'a> {
     escaping: HashSet<ExprId>,
 }
 
-fn vs(t: &Ty) -> Option<&'static str> {
-    match t {
-        Ty::Vec(e) => vec_sort(e),
-        _ => None,
-    }
-}
-
 fn fn_parts(t: &Ty) -> (Vec<Ty>, Ty) {
     match t {
         Ty::Fn(ps, r) => (ps.clone(), (**r).clone()),
@@ -429,10 +427,30 @@ fn fn_parts(t: &Ty) -> (Vec<Ty>, Ty) {
 }
 
 impl<'a> Exec<'a> {
+    // ---------- sorts ----------
+
+    /// The datatype suffix of a vector type that has an encoding. Every sort
+    /// a term uses comes from here or from `sort`, so that it is declared.
+    fn vs(&mut self, t: &Ty) -> Option<String> {
+        let Ty::Vec(elem) = t else { return None };
+        let s = vec_sort(elem)?;
+        if let Some(inner) = self.vs(elem) {
+            if !self.sorts.iter().any(|(name, _)| *name == s) {
+                self.sorts.push((s.clone(), nested_vec_decl(&inner)));
+            }
+        }
+        Some(s)
+    }
+
+    fn sort(&mut self, t: &Ty) -> Option<String> {
+        self.vs(t).or_else(|| sort(t))
+    }
+
     // ---------- obligations ----------
 
     fn script(&self, goal: &str) -> String {
         let mut s = String::from(PRELUDE);
+        s.extend(self.sorts.iter().map(|(_, decl)| decl.as_str()));
         // Quantifiers over vectors keep Z3 from finding counterexamples, so
         // only `perm?` goals get the counts. Leaving definitions out is sound.
         // Without a `perm?` nothing refers to them, and they would keep Z3
@@ -504,17 +522,21 @@ impl<'a> Exec<'a> {
         match t {
             Ty::I64 => vec![format!("(in64 {})", term)],
             Ty::Vec(e) => {
-                let Some(s) = vec_sort(e) else { return Vec::new() };
+                let Some(s) = self.vs(t) else { return Vec::new() };
                 let mut v = vec![format!("(<= 0 (len-{} {}))", s, term)];
                 if runs {
                     v.push(format!("(<= (len-{} {}) {})", s, term, MAX_LEN));
                 }
-                if **e == Ty::I64 {
+                if matches!(**e, Ty::I64 | Ty::Vec(_)) {
                     let i = self.binder();
+                    let of_each = self.range_facts(&format!("(select (arr-{} {}) {})", s, term, i), e);
+                    let of_each = if let [one] = &of_each[..] { one.clone() } else { format!("(and {})", of_each.join(" ")) };
                     v.push(format!(
-                        "(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} (len-VI {t}))) (in64 (select (arr-VI {t}) {i}))))",
+                        "(forall (({i} Int)) (=> (and (<= 0 {i}) (< {i} (len-{s} {t}))) {of_each}))",
                         i = i,
-                        t = term
+                        s = s,
+                        t = term,
+                        of_each = of_each
                     ));
                 }
                 v
@@ -529,7 +551,7 @@ impl<'a> Exec<'a> {
         if let Ty::Fn(..) = t {
             return V::F(FnV::Unknown);
         }
-        let Some(s) = sort(t) else { return V::Opaque };
+        let Some(s) = self.sort(t) else { return V::Opaque };
         let name = self.fresh_sym(hint);
         self.decls.push(format!("(declare-const {} {})", name, s));
         let facts = self.range_facts(&name, t);
@@ -717,7 +739,7 @@ impl<'a> Exec<'a> {
         let mut env: Env<'a> = Vec::new();
         for p in &d.params {
             let t = Ty::from_type(&p.ty);
-            let v = match (&t, sort(&t)) {
+            let v = match (&t, self.sort(&t)) {
                 (Ty::Fn(..), _) => V::F(FnV::Unknown),
                 (_, Some(s)) => {
                     let name = quote_sym(&p.name);
@@ -856,7 +878,7 @@ impl<'a> Exec<'a> {
                 match (tv, fv) {
                     (V::T(a), V::T(b)) => {
                         let term = format!("(ite {} {} {})", ct, a, b);
-                        if t == Ty::Vec(Box::new(Ty::I64)) {
+                        if matches!(t, Ty::Vec(_)) {
                             self.vec_ops.insert(term.clone(), VecOp::Ite(ct, a, b));
                         }
                         V::T(term)
@@ -920,22 +942,15 @@ impl<'a> Exec<'a> {
     }
 
     fn vector(&mut self, vals: Vec<V<'a>>, t: &Ty) -> V<'a> {
-        let (Some(s), Ty::Vec(elem)) = (vs(t), t) else { return V::Opaque };
-        let default = match **elem {
-            Ty::I64 => "0",
-            Ty::Bool => "false",
-            _ => "\"\"",
-        };
-        let mut arr = format!("((as const (Array Int {})) {})", sort(elem).expect("vec_sort implies an element sort"), default);
+        let (Some(s), Ty::Vec(elem)) = (self.vs(t), t) else { return V::Opaque };
+        let mut arr = default_array(elem).expect("vec_sort implies an element sort");
         for (i, v) in vals.iter().enumerate() {
             let V::T(x) = v else { return self.fresh_val(t, "vec") };
             arr = format!("(store {} {} {})", arr, i, x);
         }
         let term = format!("(mk-{} {} {})", s, arr, vals.len());
-        if s == "VI" {
-            let items = vals.into_iter().map(|v| if let V::T(x) = v { x } else { unreachable!("checked above") }).collect();
-            self.vec_ops.insert(term.clone(), VecOp::Lit(items));
-        }
+        let items = vals.into_iter().map(|v| if let V::T(x) = v { x } else { unreachable!("checked above") }).collect();
+        self.vec_ops.insert(term.clone(), VecOp::Lit(items));
         V::T(term)
     }
 
@@ -959,7 +974,8 @@ impl<'a> Exec<'a> {
             };
             ts.push(x);
         }
-        let sfx = || tys.first().and_then(vs).expect("type checker proved a vector of an encodable element");
+        let first = tys.first().and_then(|t| self.vs(t));
+        let sfx = || first.as_deref().expect("type checker proved a vector of an encodable element");
         let t = |i: usize| ts[i].as_str();
         let term = match b {
             B::Add | B::Mul | B::Sub => {
@@ -988,7 +1004,7 @@ impl<'a> Exec<'a> {
                 self.require(VcKind::Overflow, at, format!("(not (and (= {} {}) (= {} (- 1))))", t(0), I64_MIN, t(1)));
                 format!("({} {} {})", if b == B::Div { "tdiv" } else { "mod" }, t(0), t(1))
             }
-            B::Eq => match vs(&tys[0]) {
+            B::Eq => match &first {
                 Some(s) => format!("(eq-{} {} {})", s, t(0), t(1)),
                 None => format!("(= {} {})", t(0), t(1)),
             },
@@ -1041,7 +1057,7 @@ impl<'a> Exec<'a> {
                 )
             }
             B::Cons => {
-                let s = vs(&tys[1]).expect("type checker proved a vector");
+                let s = self.vs(&tys[1]).expect("type checker proved a vector");
                 let k = self.binder();
                 format!(
                     "(mk-{s} (lambda (({k} Int)) (ite (= {k} 0) {x} (select (arr-{s} {v}) (- {k} 1)))) (+ (len-{s} {v}) 1))",
@@ -1059,23 +1075,21 @@ impl<'a> Exec<'a> {
             B::IsPerm => self.is_perm(t(0), t(1)),
             B::Map | B::Filter | B::Fold | B::All | B::Vec | B::Print => unreachable!("handled above"),
         };
-        if ret == &Ty::Vec(Box::new(Ty::I64)) {
-            let op = match b {
-                B::Concat => Some(VecOp::Concat(ts[0].clone(), ts[1].clone())),
-                B::Cons => Some(VecOp::Cons(ts[0].clone(), ts[1].clone())),
-                B::Rest => Some(VecOp::Rest(ts[0].clone())),
-                B::Slice => Some(VecOp::Slice(ts[0].clone(), ts[1].clone(), ts[2].clone())),
-                _ => None,
-            };
-            if let Some(op) = op {
-                self.vec_ops.insert(term.clone(), op);
-            }
+        let op = match b {
+            B::Concat => Some(VecOp::Concat(ts[0].clone(), ts[1].clone())),
+            B::Cons => Some(VecOp::Cons(ts[0].clone(), ts[1].clone())),
+            B::Rest => Some(VecOp::Rest(ts[0].clone())),
+            B::Slice => Some(VecOp::Slice(ts[0].clone(), ts[1].clone(), ts[2].clone())),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.vec_ops.insert(term.clone(), op);
         }
         V::T(term)
     }
 
     /// `(all? f v)` as a quantifier over `k`. When `v` is a `rest` or `slice`
-    /// of another i64 vector (also of one of those), the quantifier ranges
+    /// of another vector (also of one of those), the quantifier ranges
     /// over the indices of that vector instead, with the same meaning:
     /// `v[k]` is `base[k + off]` for every `k`. Z3 cannot match a fact about
     /// `base[k + off]` with a goal about `base[j]`, so a fact about the
@@ -1120,7 +1134,7 @@ impl<'a> Exec<'a> {
     fn higher_order(&mut self, b: Builtin, mut args: Vec<V<'a>>, tys: &[Ty], ret: &Ty, at: Origin) -> V<'a> {
         let vec_ty = tys.last().expect("arity checked").clone();
         let xs = args.pop().expect("arity checked");
-        let (V::T(v), Some(s)) = (xs, vs(&vec_ty)) else {
+        let (V::T(v), Some(s)) = (xs, self.vs(&vec_ty)) else {
             // No encoding for the vector: apply the function to an arbitrary
             // element (and accumulator), so obligations in it still hold for
             // every element.
@@ -1150,11 +1164,12 @@ impl<'a> Exec<'a> {
         };
         let inlinable = self.fresh == before;
         use Builtin as B;
-        match (b, out, vs(ret)) {
+        let ret_sort = self.vs(ret);
+        match (b, out, &ret_sort) {
             (B::Map, V::T(body), Some(rs)) if inlinable => {
                 V::T(format!("(mk-{rs} (lambda (({k} Int)) {body}) (len-{s} {v}))", rs = rs, k = k, body = body, s = s, v = v))
             }
-            (B::All, V::T(body), _) if inlinable => V::T(self.all_over_base(&v, s, &k, &elem_term, &body, &in_bounds)),
+            (B::All, V::T(body), _) if inlinable => V::T(self.all_over_base(&v, &s, &k, &elem_term, &body, &in_bounds)),
             _ => {
                 let r = self.fresh_val(ret, b.name());
                 // `fold` returns whatever its function builds, so its length
@@ -1164,7 +1179,7 @@ impl<'a> Exec<'a> {
                     B::Filter => Some("<="),
                     _ => None,
                 };
-                if let (V::T(r), Some(rs), Some(rel)) = (&r, vs(ret), rel) {
+                if let (V::T(r), Some(rs), Some(rel)) = (&r, &ret_sort, rel) {
                     self.facts.push(format!("({} (len-{} {}) (len-{} {}))", rel, rs, r, s, v));
                 }
                 r
@@ -1272,12 +1287,60 @@ mod tests {
 
     #[test]
     fn a_failing_operation_on_a_value_with_no_encoding_still_has_an_obligation() {
-        // `xs` is a nested vector, which has no SMT encoding. The `get` can
-        // still fail at run time, so it must not vanish from the VCs.
-        let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> Bool (or (= (get xs 5) [1]) true))") else { return };
+        // A vector of functions has no SMT encoding. The `get` can still fail
+        // at run time, so it must not vanish from the VCs.
+        let Some(v) = verdicts("(defn f [gs : (Vec (Fn [i64] i64))] -> i64 ((get gs 5) 1))") else { return };
         assert!(v.iter().any(|(_, k, r)| k == "bounds" && r == "unsupported"), "{:?}", v);
-        let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> (Vec i64) (map (fn [x] (get x 3)) xs))") else { return };
-        assert!(v.iter().any(|(_, k, r)| k == "bounds" && r.starts_with("failed")), "{:?}", v);
+        let Some(v) = verdicts("(defn f [gs : (Vec (Fn [i64] i64)) n : i64] -> (Vec i64) (map (fn [g] (/ 1 n)) gs))") else { return };
+        assert!(v.iter().any(|(_, k, r)| k == "div-zero" && r.starts_with("failed")), "{:?}", v);
+    }
+
+    #[test]
+    fn nested_vectors_are_encoded() {
+        assert_all(
+            "(defn f [xs : (Vec (Vec i64))] -> i64 (:requires (> (len xs) 0)) (:ensures (= result (len xs))) (len xs))
+             (defn at [xs : (Vec (Vec (Vec Str))) i : i64] -> i64 (:requires (<= 0 i) (< i (len xs))) (:ensures (>= result 0))
+               (len (get xs i)))
+             (defn firsts [xs : (Vec (Vec i64))] -> (Vec i64) (:requires (all? (fn [x] (> (len x) 0)) xs))
+               (:ensures (= (len result) (len xs))) (map (fn [x] (get x 0)) xs))
+             (defn halves [xs : (Vec (Vec i64)) n : i64] -> Bool (:ensures result)
+               (:requires (all? (fn [x] (< (len x) n)) (slice xs 0 (/ (len xs) 2)))
+                          (all? (fn [x] (< (len x) n)) (slice xs (/ (len xs) 2) (len xs))))
+               (all? (fn [x] (< (len x) n)) xs))
+             (defn strs [xs : (Vec Str) s : Str] -> Bool (:ensures result)
+               (:requires (all? (fn [x] (= x s)) (slice xs 0 (/ (len xs) 2)))
+                          (all? (fn [x] (= x s)) (slice xs (/ (len xs) 2) (len xs))))
+               (all? (fn [x] (= x s)) xs))
+             (defn same [] -> Bool (:ensures result) (= [(slice [1 2 3] 0 2) []] [[1 2] (rest [7])]))",
+            "proved",
+        );
+    }
+
+    #[test]
+    fn elements_outside_a_nested_vector_do_not_tell_it_apart() {
+        // At run time these are equal. The arrays differ past the end.
+        let Some(v) = verdicts("(defn f [] -> Bool (:ensures result) (not (= [(slice [1 2 3] 0 2)] [[1 2]])))") else { return };
+        let ens = v.iter().find(|(_, k, _)| k == "ensures :clause 0").expect("an ensures VC");
+        assert_ne!(ens.2, "proved");
+    }
+
+    #[test]
+    fn a_counterexample_shows_nested_vectors() {
+        let Some(v) = verdicts("(defn f [xs : (Vec (Vec i64))] -> Bool (:requires (= xs [[1 2] [] [3]])) (:ensures result) false)") else {
+            return;
+        };
+        assert_eq!(v, [("f".into(), "ensures :clause 0".into(), "failed (xs [[1 2] [] [3]])".into())]);
+    }
+
+    #[test]
+    fn a_script_declares_only_the_sorts_it_uses() {
+        let nested = |src: &str| {
+            let obs = obligations(src);
+            let Goal::Script(s) = &obs[0].goal else { panic!("{:?}", obs) };
+            s.lines().filter_map(|l| l.strip_prefix("(declare-datatype VV")).map(|l| l[..2].to_string()).collect::<Vec<_>>()
+        };
+        assert!(nested("(defn f [a : i64 xs : (Vec Str)] -> i64 (+ a 1))").is_empty());
+        assert_eq!(nested("(defn f [a : i64 xs : (Vec (Vec (Vec Bool)))] -> i64 (+ a 1))"), ["B ", "VB"]);
     }
 
     #[test]
