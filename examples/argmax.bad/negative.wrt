@@ -1,0 +1,7 @@
+; An index before the first one, as other languages say "not found".
+(defn argmax [xs : (Vec i64)] -> i64
+  (:effects [])
+  -1)
+
+(defn main [] -> i64
+  (argmax [1 2]))

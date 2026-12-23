@@ -111,11 +111,14 @@ pub struct RtError {
     pub kind: ErrorKind,
     pub msg: String,
     pub trace: Vec<String>,
+    /// The clause that was false: its function, `requires` or `ensures`, and
+    /// its number.
+    pub clause: Option<(String, &'static str, usize)>,
 }
 
 impl RtError {
     pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Self {
-        RtError { kind, msg: msg.into(), trace: Vec::new() }
+        RtError { kind, msg: msg.into(), trace: Vec::new(), clause: None }
     }
     pub fn to_sexp(&self) -> String {
         let tr = if self.trace.is_empty() { String::new() } else { format!(" :trace ({})", self.trace.join(" ")) };

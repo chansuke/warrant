@@ -533,7 +533,10 @@ impl<'p> Interp<'p> {
         }
         match r? {
             Value::Bool(true) => Ok(()),
-            Value::Bool(false) => Err(RtError::new(ErrorKind::Contract, format!("{} failed in {}: {}", which, def.name, flat(&c.src)))),
+            Value::Bool(false) => {
+                let e = RtError::new(ErrorKind::Contract, format!("{} failed in {}: {}", which, def.name, flat(&c.src)));
+                Err(RtError { clause: Some((def.name.clone(), which, c.index)), ..e })
+            }
             o => Err(RtError::new(ErrorKind::Type, format!("contract must be bool, got {}", type_name(&o)))),
         }
     }
