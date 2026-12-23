@@ -153,7 +153,7 @@ pub enum VcKind { Requires { callee: String, index: usize }, Ensures { index: us
 
 - `rest` `cons` `slice` `concat` `range` は `lambda` で配列を作る
 - `sorted?` は隣り合う要素の比較ではなく全ペアの比較で定義する（実行時の意味は同じ。量化子のトリガーが効きやすい）
-- 要素型ごとにデータ型を作る（`VI` は i64、`VB` は Bool、`VS` は Str）。入れ子のベクタは M1 では `Unsupported`
+- 要素型ごとにデータ型を作る（`VI` は i64、`VB` は Bool、`VS` は Str）。入れ子のベクタは M1 では `Unsupported`（M4-1 で符号化した。DESIGN.md D58）
 
 プロトタイプの結果（`z3 5.1.0`、merge の「a と b が空でなく `a[0] <= b[0]`」の分岐）:
 
