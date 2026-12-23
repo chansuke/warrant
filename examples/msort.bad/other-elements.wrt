@@ -1,0 +1,7 @@
+; Sorted and of the right length, with elements the input does not have.
+(defn msort [xs : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  (range (len xs)))
+
+(defn main [] -> (Vec i64)
+  (msort [2 1]))

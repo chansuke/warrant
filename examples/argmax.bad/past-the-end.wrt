@@ -1,0 +1,7 @@
+; Counts from 1, so the last index is outside the vector.
+(defn argmax [xs : (Vec i64)] -> i64
+  (:effects [])
+  (len xs))
+
+(defn main [] -> i64
+  (argmax [1 2]))

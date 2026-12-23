@@ -21,6 +21,7 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Budgets | `bench` (exit 3; with `--scaling`, the median of the most threads) | `main.rs` (`bench`), `ast.rs` (`:budget`) | `tests/cli.rs` |
 | Spec files | `check X.spec.wrt` | `spec.rs`, `ast::lower_spec`, `vc::vacuity` | `spec.rs`, `tests/cli.rs` |
 | Conformance | `conform SPEC IMPL` (exit 0, 1, 2, 3 or 4) | `conform.rs`, `main.rs` (`conform`) | `conform.rs`, `tests/cli.rs` |
+| Wrong implementations | `reject SPEC BAD` (exit 0, 1 or 2, D52) | `conform::wrong`, `main.rs` (`reject`), `examples/*.bad/` | `tests/reject.rs` |
 | Agent loop | `scripts/agent-loop SPEC` (exit 0, 1, 2, 4 or 101) | `scripts/agent-loop`, `docs/agent-guide.md` | `tests/agent_loop.rs` |
 | Merge judge | `scripts/judge-impls` and `scripts/check-scope` (exit 0, 1 or 2), the required `judge` and `scope` checks (D46) | `scripts/judge-impls`, `scripts/check-scope`, `.github/workflows/ci.yml` (`judge`), `.github/workflows/scope.yml` | `tests/judge_impls.rs`, `tests/check_scope.rs` |
 | Spec diff | `spec-diff` (also of spec files, D51) | `specdiff.rs` | `specdiff.rs`, `tests/cli.rs` |

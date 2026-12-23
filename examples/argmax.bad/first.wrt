@@ -1,0 +1,7 @@
+; Always the first index.
+(defn argmax [xs : (Vec i64)] -> i64
+  (:effects [])
+  0)
+
+(defn main [] -> i64
+  (argmax [1 2]))

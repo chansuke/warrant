@@ -120,6 +120,38 @@ pub fn join(spec: &Source<'_>, imp: &Source<'_>) -> Result<Module, Diag> {
     ast::lower_spec(&forms, &spans)
 }
 
+/// The program that shows whether the spec rules out a wrong implementation
+/// (D52): `bad` runs under the harness it brings itself, an input that makes
+/// it go wrong, in place of the harness of the spec. `joined` is `join` of
+/// the two, and `spec` must be valid.
+pub fn wrong(spec: &Module, spec_source: &Source<'_>, bad: &Source<'_>, joined: &Module) -> Result<Judged, Vec<Issue>> {
+    // First with the harness still in its own file, so a position tells it.
+    let mut errors = crate::effects::check(joined).1;
+    errors.extend(crate::types::check(joined).err().into_iter().flatten());
+    if !errors.is_empty() {
+        return Err(errors.iter().map(Issue::of_diag).collect());
+    }
+    let is_main = |form: &Sexp| defined_name(form) == Some("main");
+    let Some(own) = bad.forms.iter().position(is_main) else {
+        let msg = quote_str("define main as a call that shows the wrong result");
+        return Err(vec![Issue { func: Some("main".into()), ..Issue::general("missing", format!(" :msg {}", msg)) }]);
+    };
+    // The harness takes the place of the spec's, so its calls are checked
+    // like those of fixed code.
+    let (mut spec_forms, mut spec_spans) = (spec_source.forms.to_vec(), spec_source.spans.to_vec());
+    let (mut forms, mut spans) = (bad.forms.to_vec(), bad.spans.to_vec());
+    let place = spec_forms.iter().position(is_main).expect("a valid spec has a harness");
+    spec_forms[place] = forms.remove(own);
+    spec_spans[place] = spans.remove(own);
+    let (spec_source, bad) = (Source { forms: &spec_forms, spans: &spec_spans }, Source { forms: &forms, spans: &spans });
+    let joined = join(&spec_source, &bad).map_err(|d| vec![Issue::of_diag(&d)])?;
+    let issues = interface(spec, &joined);
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    Judged::new(spec, &spec_source, &bad)
+}
+
 /// Whether a complete `(defn NAME PARAMS -> RET CLAUSE...)` ends there.
 fn no_body(form: &Sexp) -> bool {
     let Sexp::List(items) = form else { return false };

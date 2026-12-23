@@ -1,0 +1,7 @@
+; Returns its input as it is.
+(defn msort [xs : (Vec i64)] -> (Vec i64)
+  (:effects [])
+  xs)
+
+(defn main [] -> (Vec i64)
+  (msort [2 1]))

@@ -60,6 +60,8 @@ const USAGE: &str = "usage: warrant <command> FILE [options]
                                                  1 if not, 3 over the budget, 4 if the load average stayed above L
                                                  (default: cores / 4) in N attempts (3), --wait-s (30) apart;
                                                  no proof cache unless --cache-dir is given
+  reject SPEC BAD                                run BAD, a wrong implementation with a main that shows it: exit 0
+                                                 if an ensures of the spec file SPEC rules it out, 1 if not
 Proof options (check, conform, and run/bench with --contracts auto, the default):
   --timeout-ms N (per VC, default 2000)  --jobs N (default: all cores)  --no-cache
   --cache-dir D (default: $XDG_CACHE_HOME/warrant/proofs or ~/.cache/warrant/proofs)
@@ -785,12 +787,92 @@ fn conform(spec_path: &str, impl_path: &str, opts: &[String]) -> i32 {
     code
 }
 
+/// Runs a wrong implementation and tells whether the spec rules it out
+/// (D52): 0 only when an `ensures` of an obligation is false. A failed proof
+/// would show less, as a right implementation can fail one too.
+fn reject(spec_path: &str, bad_path: &str, _opts: &[String]) -> i32 {
+    if !spec::is_spec_path(spec_path) {
+        return usage_error("SPEC must end in .spec.wrt or .spec.wisp");
+    }
+    let mut sources = Vec::new();
+    for path in [spec_path, bad_path] {
+        match parse_file(path) {
+            Ok(src) => sources.push(src),
+            Err((e, kind)) => return file_error(&e, path, kind),
+        }
+    }
+    let (spec_src, bad_src) = (&sources[0], &sources[1]);
+    let spec_forms = conform::Source { forms: &spec_src.forms, spans: &spec_src.spans };
+    let bad_forms = conform::Source { forms: &bad_src.forms, spans: &bad_src.spans };
+    let report = |status: &str, rest: &str| {
+        println!("(reject :status {}\n  (files {} {}){})", status, quote_str(spec_path), quote_str(bad_path), rest);
+    };
+    let unclear = |issues: &[Issue]| {
+        let issues: String = issues.iter().map(|i| format!("\n    {}", i.to_sexp())).collect();
+        report("unclear", &format!("\n  :issues ({})", issues));
+        ErrorKind::Contract.exit_code()
+    };
+
+    let spec_module = match ast::lower_spec(&spec_src.forms, &spec_src.spans) {
+        Ok(m) => m,
+        Err(d) => {
+            file_error(&d.to_sexp(), spec_path, d.kind);
+            return ErrorKind::Spec.exit_code();
+        }
+    };
+    let defects = spec_defects(spec_src, &spec_module, types::check(&spec_module).as_ref());
+    if !defects.is_empty() {
+        for d in &defects {
+            file_error(&d.to_sexp(), spec_path, d.kind);
+        }
+        return ErrorKind::Spec.exit_code();
+    }
+    let joined = match conform::join(&spec_forms, &bad_forms) {
+        Ok(m) => m,
+        Err(d) if d.kind.exit_code() == ErrorKind::Load.exit_code() => return file_error(&d.to_sexp(), bad_path, d.kind),
+        Err(d) => return unclear(&[Issue::of_diag(&d)]),
+    };
+    let judged = match conform::wrong(&spec_module, &spec_forms, &bad_forms, &joined) {
+        Ok(j) => j,
+        Err(issues) => return unclear(&issues),
+    };
+    let (module, checks) = judged.checked();
+    let prog = Program::new(&module, &checks);
+    let pool = match pool(1) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
+    let error = match pool.call_main(&mut Interp::new(&prog, false)) {
+        Ok(v) => {
+            report("admitted", &format!("\n  (result {})", prog.show(&v)));
+            return ErrorKind::Contract.exit_code();
+        }
+        Err(e) => e,
+    };
+    match &error.clause {
+        Some((f, "ensures", index)) if spec_module.get(f).is_some_and(ast::FnDecl::is_obligation) => {
+            report(&format!("rejected :fn {} :clause (ensures {})", f, index), &format!("\n  {}", error.to_sexp()));
+            0
+        }
+        _ => unclear(&[Issue::general("run", format!(" :error {}", error.to_sexp()))]),
+    }
+}
+
+/// A command on two files, with its options.
+type OnTwoFiles = fn(&str, &str, &[String]) -> i32;
+
 fn real_main(args: Vec<String>) -> i32 {
     if args.len() < 3 {
         eprintln!("{}", USAGE);
         return ErrorKind::Usage.exit_code();
     }
-    if matches!(args[1].as_str(), "spec-diff" | "conform") {
+    let on_two_files: Option<OnTwoFiles> = match args[1].as_str() {
+        "spec-diff" => Some(spec_diff),
+        "conform" => Some(conform),
+        "reject" => Some(reject),
+        _ => None,
+    };
+    if let Some(command) = on_two_files {
         let Some(second) = args.get(3) else {
             eprintln!("{}", USAGE);
             return ErrorKind::Usage.exit_code();
@@ -798,7 +880,6 @@ fn real_main(args: Vec<String>) -> i32 {
         if let Err(c) = check_opts(&args[1], &args[4..]) {
             return c;
         }
-        let command = if args[1] == "conform" { conform } else { spec_diff };
         return command(&args[2], second, &args[4..]);
     }
     let (cmd, path, opts) = (args[1].as_str(), args[2].as_str(), &args[3..]);

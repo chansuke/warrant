@@ -81,6 +81,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 | D49 | 自動マージ（M3-6）: main のルールセットを D46 のテスト用のブランチと同じにし（必須のチェック `test` `lean` `tla` `judge` `scope`、ベースに追いついていること、squash だけ、admin は PR のマージに限って免除）、`scope.yml` の対象に main を足す。実装を書くのはエージェント、PR を作って自動マージを付けるのは人間、判定は保護したワークフロー、マージは GitHub の自動マージが行う。実装でないファイルを変える PR は、開発の変更も含めて admin が確かめて手でマージする（M3_DESIGN §13） | M3-5 で、D47 で止めないと決めたもののほかに止まらない手口がなくなり、D48 で正しい実装の判定がランナーで変わらなくなった。PR の作成までワークフローに任せると、書き込める認証をどこかに置くことになり、D39 に反する。開発の変更も `scope` で止めるのは、パスで承認を分ける方法（CODEOWNERS）が所有者自身の PR を止めなかったため（§11）。ユーザーが承認した（2026-12-08） |
 | D50 | i64 のベクタの `all?` の量化は、ベクタが `rest` か `slice` で作ったもの（その入れ子も）なら、元のベクタの添字の範囲で表す。`v[k]` は元のベクタの `base[k + off]` なので、`k` を `off` から `off + len v` まで動かし、要素を `base[k]` と書く。意味は変わらない | 半分ずつについての `all?` から全体についての `all?` を導けなかった。z3 は `base[k + off]` の事実を `base[j]` の目標に当てはめる手を見つけられず、時間制限を 60 秒にしても unknown のままだった（M3-7 で argmax の仕様を試して見つけた、2026-12-09）。`concat` は長さが負でない前提が要るので、今回は含めない |
 | D51 | `spec-diff` は、どちらかの版が仕様ファイル（`.spec.wrt` / `.spec.wisp`）なら、本体の変更、追加、削除も `:clause body` の `weakened` とする。`:decreases` だけの変更は、これまでどおり `(impl ...)` に出す。それ以外のファイルの判定は変えない | 仕様ファイルを渡すと `defn f has no body` で止まり、人間が承認するファイルの弱体化を調べられなかった（2026-12-23）。仕様ファイルの本体は、ハーネス、その入力、契約の式が呼ぶ述語で、どれも人間が承認したもの。`(impl ...)` に出すと、入力を小さくして予算を緩める変更や、述語を緩める変更が `ok` になる。本体が同じだけのことを求めるかは調べず、変わったら人間に見せる |
+| D52 | 仕様ごとに、通ってはいけない実装を `examples/X.bad/NAME.wrt` に添える。`warrant reject SPEC BAD` は、BAD の `main` を仕様の契約を検査しながら実行し、義務の `ensures` が偽になったときだけ終了コード 0 にする。`examples/` の仕様はどれも1つ以上持ち、`ensures` の節をどれか1つ消したら気づける組にする（M3_DESIGN §15） | `conform` は仕様の弱さを調べず、弱めた仕様と間違った実装の組を `ok` にする（2026-12-23 確認）。`conform` の不合格を根拠にすると、証明できないだけの正しい実装も「退けた」ことになる。実行は証明器にも計測にもよらず、どの節が退けたかも分かる |
 
 ## 4. 言語
 
@@ -123,12 +124,15 @@ warrant fmt   FILE [--to wisp|sexp]
 warrant bench FILE [-n N] [--contracts auto|runtime|off] [--no-typecheck] [--threads N] [--scaling]
 warrant spec-diff OLD NEW [--no-smt] [--timeout-ms N]
 warrant conform SPEC IMPL [--threads N] [--load-max L] [--attempts N] [--wait-s N]
+warrant reject SPEC BAD
 証明のオプション（check、conform と、--contracts auto の run / bench）: --timeout-ms N --jobs N --cache-dir D --no-cache
 ```
 
 `0` 成功 / `1` 実行時・契約・エフェクト違反、check 失敗 / `2` 構文・ロード・使い方・仕様ファイルの誤り / `3` 性能予算超過 / `4` 有効な計測が取れない（`conform`）
 
 `conform` は、実装が仕様ファイルに従うかを判定する（M3-2、D35、M3_DESIGN §4〜§7）。出力は `(conform :status ok|failed|over-budget|inconclusive ...)` で、不合格の理由は `(issue :kind K :fn F :clause (ensures 0) :file spec|impl :at (line L col C) ...)` に並べる。証明キャッシュは `--cache-dir` を指定したときだけ使う（D39）
+
+`reject` は、間違った実装を仕様が退けるかを判定する（D52、M3_DESIGN §15）。出力は `(reject :status rejected :fn F :clause (ensures N) ...)`（終了コード 0）、または `(reject :status admitted|unclear ...)`（1）
 
 `check` は型検査が通れば VC を生成して Z3 で証明する。出力は `(smt :status ok|failed :vcs N :proved P :failed F :unknown U :unsupported X :ms T :issues (...))` で、証明できなかった VC を `(vc :fn F :kind K :at (line L col C) :status failed :counterexample (xs [...]))` の形で列挙する。VC は `--jobs` 個（既定は論理コア数）の z3 を並列に動かして解く。結果は VC ごとにユーザーのキャッシュディレクトリ（既定 `~/.cache/warrant/proofs`、D23）にキャッシュし、`:cached C` と、今回ソルバにかけた関数 `:reproved (...)`、遅い順の3件 `:slowest ((fn kind ms) ...)` を出す。VC が1つでも failed なら終了コード 1。unknown（タイムアウト、既定 2 秒）と unsupported（入れ子のベクタなど）は失敗にしない。z3 が無ければ `(smt :status unavailable ...)`。再帰する関数は、`:decreases` で自分と、到達する再帰する関数すべての停止を証明できれば `:termination proved`、できなければ `:termination assumed`（D36、M3_DESIGN §5）
 
