@@ -51,6 +51,7 @@ Warrant の処理系は 1 つのクレートで、依存は fork-join のスケ�
 | `tests/cli.rs` | バイナリを動かす出力形式・終了コードのテスト |
 | `tests/properties.rs` | ランダムな正規形の往復、フロントエンドが panic しないこと |
 | `tests/soundness.rs` | proved な関数が実行時に失敗しないことの差分テスト（z3 が必要） |
+| `tests/encoding.rs` | 文字列、ベクタ、量化子の SMT の符号化の差分テスト。実行時と違う結果が証明されないこと（z3 が必要） |
 | `tests/runtime_diff.rs` | IR のランタイムの差分テスト。1スレッドと4スレッドの値、エラー、プロファイラのカウンタを、M1 のインタプリタが一致を確かめた期待値 `tests/runtime_diff.golden` と比べる（M2-7） |
 | `tests/agent_loop.rs` | `scripts/agent-loop` を、偽のエージェント、判定、ビルドで動かすテストと、`docs/agent-guide.md` の例の証明 |
 | `tests/judge_impls.rs` | 必須のチェック `judge` の `scripts/judge-impls` を、偽の `warrant` で動かすテスト |
@@ -81,7 +82,7 @@ target/release/warrant run   examples/msort.wrt --report
 target/release/warrant check examples/msort.wrt            # z3 が PATH にあれば契約を証明する
 target/release/warrant fmt   examples/msort.wrt            # → Wisp 表示
 target/release/warrant bench examples/msort.wrt -n 10      # 既定は --contracts auto
-target/release/warrant spec-diff OLD.wrt NEW.wrt           # 仕様の弱体化があれば終了コード 1
+target/release/warrant spec-diff OLD.wrt NEW.wrt           # 仕様の弱体化があれば終了コード 1。仕様ファイルも比べる（D51）
 scripts/bench-compare.sh main                              # main と交互に bench を取り、退行なら終了コード 1
 scripts/flamegraph.sh examples/msort.wrt out.svg           # perf と inferno が必要
 scripts/profile-breakdown.sh examples/msort.wrt out.svg    # 同。コピー・解放・割り当て・解釈の割合を S式で出す

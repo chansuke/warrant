@@ -10,7 +10,7 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Lowering and name resolution | `check`, `run`, `bench` (builtin names are reserved, D41) | `ast.rs` | `ast.rs`, `tests/cli.rs` |
 | Type checking | `check`, `run`, `bench` (`--no-typecheck` skips) | `types.rs` | `types.rs`, `tests/cli.rs` |
 | Effect checking | `check`, `run`, `bench` | `effects.rs`, and at run time `rt.rs` | `effects.rs`, `tests/m0.rs` |
-| Contract proofs | `check` | `vc.rs`, `smt.rs`, `solver.rs`, `verify.rs` | `vc.rs`, `tests/soundness.rs` |
+| Contract proofs | `check` | `vc.rs`, `smt.rs`, `solver.rs`, `verify.rs` | `vc.rs`, `tests/soundness.rs`, `tests/encoding.rs` |
 | Termination proofs | `check` (`:decreases`, D36) | `vc.rs` (`recursive_sites`, `VcKind::Decreases`), `verify::termination`, `ast::CallGraph` | `tests/cli.rs`, `vc.rs` |
 | Parallel discharge | `--jobs` | `verify::discharge` | `formal/tla/Discharge.tla` |
 | Proof cache | `--no-cache`, `--cache-dir` | `cache.rs` | `cache.rs`, `tests/cli.rs`, `formal/tla/MCProofCache.tla` |
@@ -23,5 +23,5 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Conformance | `conform SPEC IMPL` (exit 0, 1, 2, 3 or 4) | `conform.rs`, `main.rs` (`conform`) | `conform.rs`, `tests/cli.rs` |
 | Agent loop | `scripts/agent-loop SPEC` (exit 0, 1, 2, 4 or 101) | `scripts/agent-loop`, `docs/agent-guide.md` | `tests/agent_loop.rs` |
 | Merge judge | `scripts/judge-impls` and `scripts/check-scope` (exit 0, 1 or 2), the required `judge` and `scope` checks (D46) | `scripts/judge-impls`, `scripts/check-scope`, `.github/workflows/ci.yml` (`judge`), `.github/workflows/scope.yml` | `tests/judge_impls.rs`, `tests/check_scope.rs` |
-| Spec diff | `spec-diff` | `specdiff.rs` | `specdiff.rs`, `tests/cli.rs` |
+| Spec diff | `spec-diff` (also of spec files, D51) | `specdiff.rs` | `specdiff.rs`, `tests/cli.rs` |
 | Errors and exit codes | every command | `diag.rs` (`ErrorKind`), `main.rs` | `tests/cli.rs` |
