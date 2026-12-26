@@ -144,11 +144,28 @@ stop_child() {
   fi
   child=""
 }
+# The copy of the login a Codex run gets, and the hash of the user's login
+# when it was copied.
+login_copy=""
+login_hash=""
+# Puts a login that Codex refreshed back where it came from, unless the
+# user's own login changed meanwhile, and removes the copy. Call it only
+# after `stop_child`, when Codex cannot write the copy any more.
+return_login() {
+  if [ -f "$login_copy" ] && [ -f "$codex_login" ] && [ "$(hash_of "$login_copy")" != "$login_hash" ] &&
+    [ "$(hash_of "$codex_login")" = "$login_hash" ]; then
+    install -m 600 "$login_copy" "$codex_login.agent-loop"
+    mv -f "$codex_login.agent-loop" "$codex_login"
+  fi
+  if [ -n "$login_copy" ]; then rm -f "$login_copy"; fi
+  login_copy=""
+}
 # An error of this script must not look like a rejection, whose code is 1.
 # `finish` removes this trap.
 trap '
   status=$?
   stop_child
+  return_login
   if ((status == 1)); then
     echo "agent-loop: stopped by an error; see $out" >&2
     exit 2
@@ -199,6 +216,7 @@ finish() {
   echo "agent-loop: $1; see $out" >&2
   trap - EXIT
   stop_child
+  return_login
   exit "$2"
 }
 runs=0
@@ -228,6 +246,10 @@ for var in HOME USER LOGNAME LANG LC_ALL CODEX_HOME CLAUDE_CONFIG_DIR \
   HTTP_PROXY HTTPS_PROXY NO_PROXY SSL_CERT_FILE NIX_SSL_CERT_FILE; do
   if [ -n "${!var:-}" ]; then agent_env+=("$var=${!var}"); fi
 done
+# Codex reads the user's AGENTS.md and skills from HOME and CODEX_HOME even
+# with `--ignore-user-config` (M3_DESIGN section 14), so each Codex run gets
+# a home of its own that holds only a copy of the login.
+codex_login=${CODEX_HOME:-$HOME/.codex}/auth.json
 
 # Sets `sandbox`, the Codex options that let an author write only in the
 # working directory and TMP, and a reviewer nowhere. Neither reads the home
@@ -253,7 +275,7 @@ codex_sandbox() { # ROLE TMP
 # Runs in the sandbox, with the PATH Codex will use to find bwrap, before
 # each Codex run; prints only `confined` when
 # every limit holds.
-write_probe() { # ROLE TMP
+write_probe() { # ROLE TMP HOME
   cat >"$out/tools/probe" <<PROBE
 ok=1
 bad() { echo "\$1"; ok=0; }
@@ -270,6 +292,7 @@ if [ "$1" = author ]; then
 fi
 cat "$out/judge/guide.md" >/dev/null 2>&1 && bad "can read the files of the judge"
 cat "$root/Cargo.toml" >/dev/null 2>&1 && bad "can read the repository"
+ls -A "$3" >/dev/null 2>&1 && bad "can read the home of Codex, where its login is"
 { echo x >>"$out/tools/probe-write"; } 2>/dev/null && bad "can write outside the working directory"
 [ "\$(wc -l </proc/net/route)" -le 1 ] || bad "can use the network"
 for dir in /nix/store/*-source; do
@@ -286,11 +309,13 @@ run_agent() {
   local agent=$1 role=$2 dir=$3 work=$3/work probe_s=120 file
   if [ "$agent" = codex ]; then
     mkdir "$dir/tmp"
+    mkdir -m 700 "$dir/home" "$dir/home/.codex"
+    local codex_env=("${agent_env[@]}" HOME="$dir/home" CODEX_HOME="$dir/home/.codex")
     codex_sandbox "$role" "$dir/tmp"
-    write_probe "$role" "$dir/tmp"
+    write_probe "$role" "$dir/tmp" "$dir/home"
     if ((timeout_s < probe_s)); then probe_s=$timeout_s; fi
     limited "$probe_s" /dev/null "$dir/probe.out" "$dir/probe.err" \
-      env -i -C "$work" "${agent_env[@]}" PATH="$command_path" "$codex_bin" sandbox "${sandbox[@]}" -- bash "$out/tools/probe"
+      env -i -C "$work" "${codex_env[@]}" PATH="$command_path" "$codex_bin" sandbox "${sandbox[@]}" -- bash "$out/tools/probe"
     if ((code != 0)) || [ "$(cat "$dir/probe.out")" != confined ]; then
       finish sandbox-failed 2 " :exit $code :msg $(quote "$(cat "$dir/probe.out" "$dir/probe.err")")"
     fi
@@ -298,10 +323,15 @@ run_agent() {
     if [ "$role" = reviewer ]; then
       sandbox+=(--disable shell_tool --disable unified_exec --disable view_image)
     fi
+    if [ -f "$codex_login" ]; then
+      login_copy=$dir/home/.codex/auth.json
+      login_hash=$(hash_of "$codex_login")
+      install -m 600 "$codex_login" "$login_copy"
+    fi
     # `--ignore-user-config` keeps out MCP servers, which run outside the
     # sandbox. The features below reach beyond it too.
     limited "$timeout_s" "$dir/prompt.md" "$dir/agent.out" "$dir/agent.log" \
-      env -i "${agent_env[@]}" PATH="$PATH" "$codex_bin" exec -m "$codex_model" -c 'model_reasoning_effort="high"' \
+      env -i "${codex_env[@]}" PATH="$PATH" "$codex_bin" exec -m "$codex_model" -c 'model_reasoning_effort="high"' \
       --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --strict-config \
       "${sandbox[@]}" -c 'approval_policy="never"' -c 'web_search="disabled"' -c project_doc_max_bytes=0 \
       --disable apps --disable plugins --disable hooks --disable browser_use --disable computer_use \
@@ -312,6 +342,7 @@ run_agent() {
     for file in .git .codex .aws .agents; do
       rmdir "$work/$file" 2>/dev/null || true
     done
+    return_login
   else
     # No shell. `--restricted` keeps the file tools in the working directory.
     local tools=""

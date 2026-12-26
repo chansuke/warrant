@@ -27,6 +27,8 @@ step() {
 const CODEX: &str = r#"
 echo "$@" >>"$FAKE/codex.args"
 env | cut -d= -f1 >>"$FAKE/agent.env"
+echo "$1 $HOME $CODEX_HOME" >>"$FAKE/codex.home"
+echo "$1 $(cd "$HOME" && find . -mindepth 1 | sort | tr '\n' ' ')" >>"$FAKE/codex.home.files"
 if [ "$1" = sandbox ]; then echo "$PATH" >>"$FAKE/probe.path"; . "$FAKE/probe"; exit; fi
 while [ $# -gt 0 ]; do
   case $1 in -C) work=$2 ;; -o) answer=$2 ;; esac
@@ -84,7 +86,7 @@ impl World {
             assert!(Command::new("chmod").args(["-R", "u+rwX"]).arg(&dir).status().unwrap().success());
             fs::remove_dir_all(&dir).unwrap();
         }
-        for sub in ["repo/scripts", "repo/docs", "repo/examples", "bin", "fake"] {
+        for sub in ["repo/scripts", "repo/docs", "repo/examples", "bin", "fake", "home"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         fs::copy("scripts/agent-loop", dir.join("repo/scripts/agent-loop")).unwrap();
@@ -138,6 +140,8 @@ impl World {
             .args(args)
             .env("CI", "1")
             .env("PATH", path)
+            .env("HOME", self.dir.join("home"))
+            .env_remove("CODEX_HOME")
             .envs([
                 ("GITHUB_WORKSPACE", "set in CI"),
                 ("CODEX_EXEC_SERVER_URL", "none"),
@@ -332,6 +336,58 @@ fn the_probe_uses_the_bwrap_and_the_options_of_the_agent() {
     }
     let reviewer = w.read("fake/claude.args");
     assert!(reviewer.contains("--restricted") && reviewer.contains("--tools  --permission-mode"), "{}", reviewer);
+}
+
+/// The home of the user, as Codex would find it without the loop.
+fn user_home(w: &World) -> PathBuf {
+    let home = w.dir.join("home");
+    for dir in [".codex", ".agents/skills/s"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(home.join(".codex/AGENTS.md"), "the instructions of the user\n").unwrap();
+    fs::write(home.join(".agents/skills/s/SKILL.md"), "a skill of the user\n").unwrap();
+    fs::write(home.join(".codex/auth.json"), "login 1\n").unwrap();
+    home
+}
+
+#[test]
+fn codex_gets_a_home_with_nothing_of_the_user_but_the_login() {
+    let w = World::new("codex-home");
+    let home = user_home(&w);
+    // Codex refreshes the login while it writes.
+    w.steps("author", &["echo one >x.impl.wrt; echo 'login 2' >\"$CODEX_HOME/auth.json\""]);
+    w.steps("conform", &[OK]);
+    w.steps("review", &["echo 'VERDICT: ok'"]);
+    let o = w.run(&[]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let out = w.dir.join("out").canonicalize().unwrap();
+    let homes = w.read("fake/codex.home");
+    assert_eq!(homes.lines().count(), 2, "{}", homes);
+    for line in homes.lines() {
+        let [_, h, codex_home] = line.split(' ').collect::<Vec<_>>()[..] else { panic!("{}", line) };
+        assert!(Path::new(h).starts_with(&out), "{}", line);
+        assert_eq!(codex_home, format!("{}/.codex", h), "{}", line);
+    }
+    let files = w.read("fake/codex.home.files");
+    assert_eq!(files, "sandbox ./.codex \nexec ./.codex ./.codex/auth.json \n", "only the login, and only for the run");
+    assert_eq!(fs::read_to_string(home.join(".codex/auth.json")).unwrap(), "login 2\n", "a refreshed login goes back");
+    let left = Command::new("find").arg(&out).args(["-name", "auth.json"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "", "no login stays in the directory of the loop");
+}
+
+#[test]
+fn a_login_the_user_changed_during_the_run_is_kept() {
+    let w = World::new("codex-home-changed");
+    let home = user_home(&w);
+    w.steps(
+        "author",
+        &["echo one >x.impl.wrt; echo 'login 2' >\"$CODEX_HOME/auth.json\"; echo 'login 3' >\"$FAKE/../home/.codex/auth.json\""],
+    );
+    w.steps("conform", &[OK]);
+    w.steps("review", &["echo 'VERDICT: ok'"]);
+    let o = w.run(&[]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert_eq!(fs::read_to_string(home.join(".codex/auth.json")).unwrap(), "login 3\n");
 }
 
 #[test]
