@@ -1,6 +1,6 @@
 # Warrant M4 設計: record と enum
 
-最終更新: 2026-12-23（承認済み。M4-1 と M4-2 を実装）
+最終更新: 2026-12-29（承認済み。M4-1〜M4-3 を実装）
 
 DESIGN.md §9 の未決事項「型システムの範囲」のうち、ユーザー定義型だけを決める。多相と所有権は対象外。§10 の判断は Decision Log の D53〜D57 にある。
 
@@ -53,9 +53,11 @@ DESIGN.md §9 の未決事項「型システムの範囲」のうち、ユーザ
 
 ## 4. 型検査と AST
 
-- `ast::Module` に `types: Vec<TypeDecl>` を足す。M4-2 の宣言は record だけを持つ。M4-3 で、record を構成子が1つの enum として持つ形に広げる
-- `Type` と `Ty` に、宣言そのものを持つ `Record(Arc<Record>)` を足す（D59。当初の案は番号の `Named(TypeIdx)`）。構造が同じでも名前が違えば別の型
-- `ExprKind` に `Make`、`With`、`Getter`（`Order.qty` という関数。読み取りはその呼び出し）を足す。M4-3 で `Match` を足す。`Builtin` には足さない。`Builtin` は固定の表で、型ごとに増えるものを置けない
+- `ast::Module` に `types: Vec<TypeDecl>` を足す。宣言は `TypeDef`（名前、enum かどうか、構成子の列）で、record は型と同じ名前の構成子を1つ持つ（M4-3）
+- `Type` と `Ty` に、宣言そのものを持つ `Data(Arc<TypeDef>)` を足す（D59。当初の案は番号の `Named(TypeIdx)`、M4-2 では `Record`）。構造が同じでも名前が違えば別の型
+- `ExprKind` に `Make`（構成子の番号を持つ）、`With`、`Getter`（`Order.qty` という関数。読み取りはその呼び出し）、`Match` を足す。`Builtin` には足さない。`Builtin` は固定の表で、型ごとに増えるものを置けない
+- `match` の腕は、構成子の宣言の順に1つずつ書く。腕が名前を付けるフィールドも宣言の順で、書かないフィールドがあってもよい（D61）。腕の番号が構成子の番号になる
+- `match` の網羅と腕の順序は `lower` が調べ、`:kind type` のエラーにする。値の型が enum かどうかは `types.rs` が調べる
 - 型の宣言の循環は、`Vec` を挟むものも含めて `lower` でエラーにする
 - エフェクト: 作る、読む、分解する操作は純粋。エフェクトは部分式の和
 
@@ -163,6 +165,17 @@ M4-2 と M4-3 では、型を使う部分を一部だけ実装した状態にし
 - `tests/soundness.rs`、`tests/properties.rs`、`tests/bypass.rs` にも型を足す
 - `formal/lean/` の証明は契約の省略についてで、値の形に依存しないとみている。M4-2 で確かめる
 
+M4-3 で enum について4つの誤りを1つずつ入れ、テストが落ちることを確かめた（2026-12-29）。
+
+| 入れた誤り | 落ちたテスト |
+|---|---|
+| enum の `=` を SMT の `=` にする | `vc.rs` の `enums_and_matches_are_encoded`、`wrong_claims_about_enums_are_not_proved` |
+| `match` の腕の仮定（構成子の判定）を落とす | `vc.rs` の `enums_and_matches_are_encoded` |
+| 腕の構成子を1つずらす | 上の2つと、`tests/encoding.rs` の `no_result_but_the_one_at_run_time_is_proved` |
+| 腕のフィールドを、同じ型の隣のフィールドにずらす | `tests/encoding.rs` の同じテストと、`vc.rs` の `enums_and_matches_are_encoded`（`Span` の例を足した後） |
+
+実行時では、`match` の腕の末尾を末尾位置にしないと `tests/records.rs` の `a_cons_in_an_arm_is_in_tail_position` が落ちた。`Data::take` が一意のときもフィールドを写す誤りは、写しの回数を変えない（`take` の終わりに `Data` を手放すと参照は1つに戻る）ので、テストでは区別できない
+
 ## 9. 見送った案
 
 - **型の不変条件（`(:invariant ...)`）**: `ok?` を何度も書かずに済む。ただし、値を作るすべての箇所に証明義務が生まれ、ベクタの要素すべてに量化された事実が付く。証明の速さ（D3）への影響が読めないので、`ledger` を述語で書いてから、必要かを決める
@@ -185,6 +198,8 @@ A〜E は順に D53〜D57。
 `match` という名前の `defn` が書けなくなる点は、既存のプログラムを壊す変更。`examples/` には使っているものがない。
 
 ## 11. 未確認の点
+
+- **M4-5 の前に決める**: `requires` の `all?` の関数の中で自作の述語を呼ぶと、その述語の `ensures` が使われない。`(:requires (all? (fn [s] (ok? s)) xs))` から `(ok? (get xs 0))` は証明されない。i64 の述語でも同じで、M4 の前からある（M4-3 で、main の版でも同じ反例になることを確かめた）。`ledger` の仕様が口座の列を扱うなら、述語の中身を `all?` に直接書くことになる
 
 - **M4-5 の前に決める**: 義務の `requires` で自作の述語を呼ぶ仕様は、今は不正になる。`(:requires (small? x))` の充足可能性を調べる VC（`vacuous`、D35）が、呼び出しの結果を近似とみなして `unsupported` になるため。i64 だけでも起き、M4 の前からある。D57 は述語で書くと決めたので、`ledger` は `(ok? s)` を `requires` に書けない。`ensures` が `(= result E)` の関数は値が1つに決まるので、近似とみなさない案がある
 - §5.5 は手で書いたスクリプトでの結果。関数の呼び出しや多くの事実が重なる実際の VC で同じ速さになるかは、M4-2 と M4-3 で測る

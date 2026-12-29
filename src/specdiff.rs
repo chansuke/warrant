@@ -113,10 +113,10 @@ fn compare(old: &Module, new: &Module, solver: Option<&dyn Solver>, fixed_bodies
     let change = |f: &str, clause, change, verdict, detail: String| SpecChange { fn_name: f.to_string(), clause, change, verdict, detail };
     // Contracts and signatures name types, so another declaration changes
     // what they mean though their text stays (D56).
-    let find = |m: &Module, name: &str| m.types.iter().find(|t| t.record.name == name).map(|t| t.source.clone());
+    let find = |m: &Module, name: &str| m.types.iter().find(|t| t.def.name == name).map(|t| t.source.clone());
     let mut same_types = true;
     for o in &old.types {
-        let name = o.record.name.as_str();
+        let name = o.def.name.as_str();
         let now = find(new, name);
         if now.as_ref() != Some(&o.source) {
             same_types = false;
@@ -127,8 +127,8 @@ fn compare(old: &Module, new: &Module, solver: Option<&dyn Solver>, fixed_bodies
             spec.push(change(name, "type", how, Verdict::Weakened, detail));
         }
     }
-    for n in new.types.iter().filter(|n| find(old, &n.record.name).is_none()) {
-        spec.push(change(&n.record.name, "type", "added", Verdict::New, format!(" :new {}", flat(&n.source))));
+    for n in new.types.iter().filter(|n| find(old, &n.def.name).is_none()) {
+        spec.push(change(&n.def.name, "type", "added", Verdict::New, format!(" :new {}", flat(&n.source))));
     }
     for o in &old.fns {
         if new.get(&o.name).is_none() {

@@ -13,6 +13,7 @@ use warrant::sexp::parse_all_spanned;
 
 const DECLS: &str = "(record P [x : i64 tags : (Vec i64)])
 (record Q [p : P s : Str])
+(enum E (A [x : i64 tags : (Vec i64)]) (B []))
 ";
 
 /// What `main` returns, or the kind and message of its error, and the vector
@@ -109,6 +110,58 @@ fn without_type_checking_a_wrong_record_is_an_error_and_not_a_panic() {
     assert_eq!(run(&format!("(defn main [] -> i64 (= {} (P :x 1 :tags 2)))", q)).as_deref(), Ok("false"));
 }
 
+#[test]
+fn enums_are_made_matched_and_compared() {
+    let a = "(E.A :x 1 :tags [2 3])";
+    let sum = "(fn [e] (match e (E.A [:x x :tags t] (+ x (len t))) (E.B [] -1)))";
+    for (body, want) in [
+        (a.to_string(), a),
+        ("(E.B)".into(), "(E.B)"),
+        (format!("[{} (E.B)]", a), "[(E.A :x 1 :tags [2 3]) (E.B)]"),
+        (format!("(map {} [{} (E.B) (E.A :x 5 :tags [])])", sum, a), "[3 -1 5]"),
+        ("(match (P :x 4 :tags [1]) (P [:tags t] (cons 0 t)))".to_string(), "[0 1]"),
+        (
+            format!("(Q :p (match {} (E.A [:x x :tags t] (P :x x :tags t)) (E.B [] (P :x 0 :tags []))) :s \"\")", a),
+            "(Q :p (P :x 1 :tags [2 3]) :s \"\")",
+        ),
+        (format!("[(= {} (E.A :x 1 :tags (slice [9 2 3] 1 3))) (= {} (E.B)) (= (E.B) (E.B))]", a, a), "[true false true]"),
+        // The value that was taken apart stays as it was.
+        (format!("(let [e {}] [(match e (E.A [:tags t] (cons 0 t)) (E.B [] [])) e])", a), "[[0 2 3] (E.A :x 1 :tags [2 3])]"),
+        // Only the arm that matches runs.
+        ("(match (E.B) (E.A [] (/ 1 0)) (E.B [] 7))".into(), "7"),
+        ("(match (/ 1 0) (E.A [] 1) (E.B [] 2))".into(), "div-zero (/ 1 0)"),
+    ] {
+        let got = run(&format!("(defn main [] -> i64 {})", body));
+        assert_eq!(got.unwrap_or_else(|e| e), want, "{}", body);
+    }
+}
+
+#[test]
+fn without_type_checking_a_match_on_another_value_is_an_error_and_not_a_panic() {
+    for (of, want) in [("1", "type (match ...) expects E, got i64"), ("(P :x 1 :tags [])", "type (match ...) expects E, got P")] {
+        let body = format!("(match {} (E.A [] 1) (E.B [] 2))", of);
+        assert_eq!(run(&format!("(defn main [] -> i64 {})", body)), Err(want.into()), "{}", body);
+    }
+    assert_eq!(run("(defn main [] -> i64 (+ 1 (E.B)))"), Err("type (+ ...) expects i64, got enum".into()));
+}
+
+#[test]
+fn a_cons_in_an_arm_is_in_tail_position() {
+    // Deeper than the limit on calls, so it runs only as a loop (D29).
+    let src = "(defn count [e : E] -> (Vec i64)
+          (match e (E.A [:x x :tags t] (if (= x 0) t (cons x (count (E.A :x (- x 1) :tags t))))) (E.B [] [])))
+        (defn main [] -> i64 (len (count (E.A :x 300000 :tags [0]))))";
+    assert_eq!(run(src).as_deref(), Ok("300001"));
+}
+
+#[test]
+fn calls_in_the_arms_of_a_match_may_run_in_parallel() {
+    let src = "(defn fib [n : i64] -> i64 (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+        (defn f [e : E] -> i64 (match e (E.A [:x x] (+ (fib x) (fib (- x 1)))) (E.B [] (+ (fib 3) (fib 4)))))
+        (defn main [] -> i64 (+ (f (E.A :x 15 :tags [])) (f (E.B))))";
+    assert_eq!(run(src).as_deref(), Ok("992"));
+}
+
 /// Elements copied when a vector in a record grows by one, `n` times.
 fn growth(step: &str, n: u64) -> u64 {
     let src = format!(
@@ -129,6 +182,10 @@ fn a_vector_read_last_from_a_record_grows_in_place() {
     assert!(b as f64 <= 2.5 * a as f64 && b <= 10 * 4000, "{} copies at n=2000, {} at n=4000", a, b);
     // `with` still holds the vector while the new one is made.
     assert!(growth("(P.with p :tags (cons n (P.tags p)))", 2000) > 2000 * 2000 / 2);
+    // A match takes the fields out too (§6 of M4_DESIGN).
+    let step = "(match p (P [:x x :tags tags] (P :x x :tags (cons n tags))))";
+    let (a, b) = (growth(step, 2000), growth(step, 4000));
+    assert!(b as f64 <= 2.5 * a as f64 && b <= 10 * 4000, "{} copies at n=2000, {} at n=4000", a, b);
 }
 
 struct Out {
@@ -190,4 +247,126 @@ fn the_commands_take_records() {
     let over = lost.replace(":orders [])", ":orders [(Order.with o :qty 9)])");
     let o = warrant(&["reject", &spec, &source("over.wrt", &over)]);
     assert!(o.code == 0 && o.stdout.starts_with("(reject :status rejected :fn add :clause (ensures 0)"), "{}", o.stdout);
+}
+
+const BALANCE: &str = "(enum Acct (Open [balance : i64]) (Closed []))
+(enum Cmd (Deposit [amount : i64]) (Withdraw [amount : i64]) (Close []))
+(defn ok? [s : Acct] -> Bool (:effects [])
+  (:ensures (= result (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true))))
+  (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true)))
+(defn step [s : Acct c : Cmd] -> Acct (:effects [])
+  (:requires (ok? s))
+  (:ensures (ok? result))
+  (match s
+    (Acct.Open [:balance b]
+      (match c
+        (Cmd.Deposit [:amount a] (if (and (>= a 0) (<= a 1000000) (<= b 1000000000)) (Acct.Open :balance (+ b a)) s))
+        (Cmd.Withdraw [:amount a] (if (and (>= a 0) (<= a b)) (Acct.Open :balance (- b a)) s))
+        (Cmd.Close [] (Acct.Closed))))
+    (Acct.Closed [] s)))
+";
+
+/// The example of M4-3 in M4_DESIGN §8: the balance never goes below zero
+/// is proved, and without the check of the balance the counterexample can be
+/// pasted into a program that breaks the contract.
+#[test]
+fn the_balance_is_proved_and_a_counterexample_runs() {
+    if warrant::solver::Z3::find_for_test(2000).is_none() {
+        return;
+    }
+    let o = warrant(&["check", &source("balance.wrt", BALANCE)]);
+    assert!(o.code == 0 && o.stdout.contains(":failed 0 :unknown 0 :unsupported 0"), "{}", o.stdout);
+    // Its `requires` is proved where it is called, and nothing calls it here.
+    assert!(o.stdout.contains("(step :effects [] :inferred [] :requires 1 :ensures 1 :level runtime-checked :clauses (requires [runtime-checked] ensures [proved]))"), "{}", o.stdout);
+
+    let wrong = BALANCE.replace("(and (>= a 0) (<= a b))", "(>= a 0)");
+    let o = warrant(&["check", &source("balance-wrong.wrt", &wrong)]);
+    let out = warrant::sexp::parse_output(&o.stdout).unwrap();
+    let found = counterexample(&out).unwrap_or_else(|| panic!("no counterexample: {}", o.stdout));
+    let warrant::sexp::Sexp::List(items) = found else { panic!("not a list: {}", o.stdout) };
+    let [_, s, _, c] = items.as_slice() else { panic!("not two values: {}", o.stdout) };
+    let (s, c) = (warrant::sexp::flat(s), warrant::sexp::flat(c));
+    let main = format!("(defn main [] -> Acct (step {} {}))", s, c);
+    let ran = run_balance(&format!("{}{}", wrong, main));
+    assert_eq!(ran, Err("contract ensures failed in step: (ok? result)".into()), "{}", main);
+    // The honest version leaves the account as it was.
+    assert_eq!(run_balance(&format!("{}{}", BALANCE, main)), Ok(s.clone()), "{}", main);
+
+    // A match without the arm for a closed account is a type error.
+    let partial = BALANCE.replace("\n    (Acct.Closed [] s)))", "))");
+    let o = warrant(&["check", &source("balance-partial.wrt", &partial)]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stdout
+            .starts_with("(error :kind type :at (line 9 col 3) :msg \"the match misses Acct.Closed; write an arm for each constructor\")"),
+        "{}",
+        o.stdout
+    );
+}
+
+/// The value after the first `:counterexample` in the output.
+fn counterexample(forms: &[warrant::sexp::Sexp]) -> Option<&warrant::sexp::Sexp> {
+    use warrant::sexp::Sexp;
+    forms.iter().enumerate().find_map(|(i, f)| match f {
+        Sexp::Kw(k) if k == "counterexample" => forms.get(i + 1),
+        Sexp::List(items) => counterexample(items),
+        _ => None,
+    })
+}
+
+/// What `main` returns with every contract checked, without the declarations
+/// of the other tests.
+fn run_balance(src: &str) -> Result<String, String> {
+    let (forms, spans) = parse_all_spanned(src).unwrap();
+    let m = lower(&forms, &spans).unwrap();
+    let prog = Program::new(&m, &Checks::new(&m, Mode::Runtime, None));
+    Interp::new(&prog, false).call_main().map(|v| prog.show(&v)).map_err(|e| format!("{} {}", e.kind, e.msg))
+}
+
+const LEDGER: &str = "(enum Acct (Open [balance : i64]) (Closed []))
+(enum Cmd (Deposit [amount : i64]) (Withdraw [amount : i64]) (Close []))
+(defn ok? [s : Acct] -> Bool (:effects [])
+  (:ensures (= result (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true))))
+  (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true)))
+(defn step [s : Acct c : Cmd] -> Acct (:effects [])
+  (:requires (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true)))
+  (:ensures (ok? result)))
+(defn main [] -> Acct (:effects []) (:budget (wall-ms 60000)) (step (Acct.Open :balance 1) (Cmd.Withdraw :amount 1)))
+";
+
+#[test]
+fn the_commands_take_enums() {
+    if warrant::solver::Z3::find_for_test(2000).is_none() {
+        return;
+    }
+    let spec = source("ledger.spec.wrt", LEDGER);
+    let o = warrant(&["check", &spec]);
+    assert!(o.code == 0 && o.stdout.contains("(roundtrip ok)") && o.stdout.contains("(spec :status ok)"), "{}", o.stdout);
+    let wisp = source("ledger.spec.wisp", &warrant(&["fmt", &spec]).stdout);
+    let o = warrant(&["spec-diff", &spec, &wisp]);
+    assert!(o.code == 0 && o.stdout.contains("(spec)\n  (impl)"), "{}", o.stdout);
+
+    // A new constructor weakens the spec, though no contract changed (D56).
+    let more = LEDGER.replace("(Close []))", "(Close []) (Reopen []))");
+    let o = warrant(&["spec-diff", &spec, &source("ledger-more.spec.wrt", &more)]);
+    assert!(o.code == 1 && o.stdout.contains("Cmd :clause type :change changed :verdict weakened"), "{}", o.stdout);
+
+    let honest = "(defn step [s : Acct c : Cmd] -> Acct (:effects [])
+          (:requires (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true)))
+          (:ensures (ok? result))
+          (match s (Acct.Open [:balance b]
+                     (match c (Cmd.Deposit [:amount a] (if (and (>= a 0) (<= a 1000) (<= b 1000000)) (Acct.Open :balance (+ b a)) s))
+                              (Cmd.Withdraw [:amount a] (if (and (>= a 0) (<= a b)) (Acct.Open :balance (- b a)) s))
+                              (Cmd.Close [] (Acct.Closed))))
+                   (Acct.Closed [] s)))";
+    let o = warrant(&["conform", &spec, &source("ledger.impl.wrt", honest), "--load-max", "1000000"]);
+    assert!(o.code == 0 && o.stdout.contains("(conform :status ok"), "{}", o.stdout);
+    // Without the check of the balance, `step` overdraws, and the proof
+    // shows how.
+    let overdrawn = honest.replace("(and (>= a 0) (<= a b))", "(>= a 0)");
+    let o = warrant(&["conform", &spec, &source("overdrawn.impl.wrt", &overdrawn), "--load-max", "1000000"]);
+    assert!(o.code == 1 && o.stdout.contains(":counterexample (s (Acct.Open :balance "), "{}", o.stdout);
+    let shown = format!("{}\n(defn main [] -> Acct (step (Acct.Open :balance 0) (Cmd.Withdraw :amount 1)))", overdrawn);
+    let o = warrant(&["reject", &spec, &source("overdrawn.wrt", &shown)]);
+    assert!(o.code == 0 && o.stdout.starts_with("(reject :status rejected :fn step :clause (ensures 0)"), "{}", o.stdout);
 }

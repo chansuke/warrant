@@ -3,7 +3,7 @@
 //! of an array and a length, one per element sort. A record is a datatype of
 //! its fields.
 
-use crate::ast::Record;
+use crate::ast::TypeDef;
 use crate::types::Ty;
 
 /// Datatype suffix for `(Vec elem)`: `VI` for i64, `VB` for Bool, `VS` for
@@ -15,7 +15,7 @@ pub fn vec_sort(elem: &Ty) -> Option<String> {
         Ty::Bool => Some("VB".into()),
         Ty::Str => Some("VS".into()),
         Ty::Vec(e) => Some(format!("V{}", vec_sort(e)?)),
-        Ty::Record(r) => Some(format!("V{}", record_sort(r))),
+        Ty::Data(r) => Some(format!("V{}", record_sort(r))),
         Ty::Fn(..) | Ty::Var(_) => None,
     }
 }
@@ -27,7 +27,7 @@ pub fn sort(t: &Ty) -> Option<String> {
         Ty::Bool => Some("Bool".into()),
         Ty::Str => Some("String".into()),
         Ty::Vec(e) => vec_sort(e),
-        Ty::Record(r) => Some(record_sort(r)),
+        Ty::Data(r) => Some(record_sort(r)),
         Ty::Fn(..) | Ty::Var(_) => None,
     }
 }
@@ -46,19 +46,44 @@ fn plain(name: &str) -> String {
     out
 }
 
-/// The datatype of a record. `quote_sym` writes no `%` before a `.`, so no
-/// variable has a name made from this one.
-pub fn record_sort(r: &Record) -> String {
+/// The datatype of a record or an enum. `quote_sym` writes no `%` before a
+/// `.`, so no variable has a name made from this one.
+pub fn record_sort(r: &TypeDef) -> String {
     format!("R%.{}", plain(&r.name))
 }
 
-/// The selector of a field.
-pub fn field_sel(r: &Record, field: usize) -> String {
-    format!("get-{}/{}", record_sort(r), plain(&r.fields[field].0))
+/// The SMT name of constructor `c` without its `mk-` or `get-`: the sort,
+/// and for an enum the constructor.
+fn ctor_part(t: &TypeDef, c: usize) -> String {
+    if t.is_enum {
+        format!("{}/{}", record_sort(t), plain(&t.ctors[c].name))
+    } else {
+        record_sort(t)
+    }
 }
 
-pub fn make_record(r: &Record, fields: &[String]) -> String {
-    format!("(mk-{} {})", record_sort(r), fields.join(" "))
+/// The selector of field `field` of constructor `c`.
+pub fn field_sel(t: &TypeDef, c: usize, field: usize) -> String {
+    format!("get-{}/{}", ctor_part(t, c), plain(&t.ctors[c].fields[field].0))
+}
+
+/// The SMT constructor of constructor `c`.
+pub fn ctor_fn(t: &TypeDef, c: usize) -> String {
+    format!("mk-{}", ctor_part(t, c))
+}
+
+/// A value of constructor `c`. One with no fields is a constant.
+pub fn make_record(t: &TypeDef, c: usize, fields: &[String]) -> String {
+    if fields.is_empty() {
+        ctor_fn(t, c)
+    } else {
+        format!("({} {})", ctor_fn(t, c), fields.join(" "))
+    }
+}
+
+/// Whether `term` was made by constructor `c`.
+pub fn is_ctor(t: &TypeDef, c: usize, term: &str) -> String {
+    format!("((_ is {}) {})", ctor_fn(t, c), term)
 }
 
 /// The function that compares two values of type `t`: `=` only where it
@@ -67,26 +92,32 @@ pub fn eq_fn(t: &Ty) -> Option<String> {
     Some(match t {
         Ty::I64 | Ty::Bool | Ty::Str => "=".into(),
         Ty::Vec(e) => format!("eq-{}", vec_sort(e)?),
-        Ty::Record(r) => format!("eq-{}", record_sort(r)),
+        Ty::Data(r) => format!("eq-{}", record_sort(r)),
         Ty::Fn(..) | Ty::Var(_) => return None,
     })
 }
 
-/// The datatype and the equality of a record, whose field types come first.
-pub fn record_decl(r: &Record) -> Option<String> {
+/// The datatype and the equality of a record or an enum, whose field types
+/// come first. Two values are equal when one constructor made both and
+/// their fields are equal (§5.2 of M4_DESIGN).
+pub fn record_decl(r: &TypeDef) -> Option<String> {
     let s = record_sort(r);
-    let (mut sels, mut eqs) = (Vec::new(), Vec::new());
-    for (i, (_, t)) in r.fields.iter().enumerate() {
-        let (t, sel) = (Ty::from_type(t), field_sel(r, i));
-        sels.push(format!("({} {})", sel, sort(&t)?));
-        eqs.push(format!("({} ({sel} a) ({sel} b))", eq_fn(&t)?, sel = sel));
+    let (mut ctors, mut cases) = (Vec::new(), Vec::new());
+    for (c, ctor) in r.ctors.iter().enumerate() {
+        let (mut sels, mut eqs) = (Vec::new(), Vec::new());
+        for (i, (_, t)) in ctor.fields.iter().enumerate() {
+            let (t, sel) = (Ty::from_type(t), field_sel(r, c, i));
+            sels.push(format!(" ({} {})", sel, sort(&t)?));
+            eqs.push(format!("({} ({sel} a) ({sel} b))", eq_fn(&t)?, sel = sel));
+        }
+        ctors.push(format!("({}{})", ctor_fn(r, c), sels.concat()));
+        if r.is_enum {
+            eqs.splice(0..0, [is_ctor(r, c, "a"), is_ctor(r, c, "b")]);
+        }
+        cases.push(format!("(and {})", eqs.join(" ")));
     }
-    Some(format!(
-        "(declare-datatype {s} ((mk-{s} {})))\n(define-fun eq-{s} ((a {s}) (b {s})) Bool (and {}))\n",
-        sels.join(" "),
-        eqs.join(" "),
-        s = s
-    ))
+    let eq = if let [one] = &cases[..] { one.clone() } else { format!("(or {})", cases.join(" ")) };
+    Some(format!("(declare-datatype {s} ({}))\n(define-fun eq-{s} ((a {s}) (b {s})) Bool {})\n", ctors.join(" "), eq, s = s))
 }
 
 /// Some value of a type that has a sort.
@@ -96,9 +127,9 @@ pub fn default_value(t: &Ty) -> Option<String> {
         Ty::Bool => "false".into(),
         Ty::Str => "\"\"".into(),
         Ty::Vec(e) => format!("(mk-{} {} 0)", vec_sort(e)?, default_array(e)?),
-        Ty::Record(r) => {
-            let fields: Option<Vec<String>> = r.fields.iter().map(|(_, t)| default_value(&Ty::from_type(t))).collect();
-            make_record(r, &fields?)
+        Ty::Data(r) => {
+            let fields: Option<Vec<String>> = r.ctors[0].fields.iter().map(|(_, t)| default_value(&Ty::from_type(t))).collect();
+            make_record(r, 0, &fields?)
         }
         Ty::Fn(..) | Ty::Var(_) => return None,
     })
@@ -247,14 +278,31 @@ mod tests {
 
     #[test]
     fn distinct_records_and_fields_have_distinct_plain_symbols() {
-        use crate::ast::Type;
-        let sels: Vec<String> = [("A", "x"), ("A", "X"), ("A%", "x"), ("A%25.", "x"), ("A/", "x"), ("A|\\é", "x-y"), ("I", "x")]
-            .iter()
-            .map(|(name, field)| {
-                let r = Record { name: name.to_string(), fields: vec![(field.to_string(), Type::I64)] };
-                field_sel(&r, 0)
-            })
-            .collect();
+        use crate::ast::{Ctor, Type};
+        // A record, or an enum with the constructor named.
+        let types = [
+            ("A", None, "x"),
+            ("A", None, "X"),
+            ("A%", None, "x"),
+            ("A%25.", None, "x"),
+            ("A/", None, "x"),
+            ("A|\\é", None, "x-y"),
+            ("I", None, "x"),
+            ("A", Some("X"), "x"),
+            ("A", Some("x"), "X"),
+            ("A", Some("X/x"), "y"),
+            ("A", Some("Y"), "x/y"),
+        ];
+        let mut sels: Vec<String> = Vec::new();
+        for (name, ctor, field) in types {
+            let fields = vec![(field.to_string(), Type::I64)];
+            let ctors = vec![Ctor { name: ctor.unwrap_or(name).to_string(), fields }];
+            let t = TypeDef { name: name.to_string(), is_enum: ctor.is_some(), ctors };
+            sels.push(field_sel(&t, 0, 0));
+            if t.is_enum {
+                sels.push(ctor_fn(&t, 0));
+            }
+        }
         assert_eq!(sels.iter().collect::<std::collections::BTreeSet<_>>().len(), sels.len(), "{:?}", sels);
         assert!(sels.iter().all(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || "-%./".contains(c))), "{:?}", sels);
         // Even a variable that is written like a selector is another symbol.

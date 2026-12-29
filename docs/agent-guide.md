@@ -14,8 +14,8 @@ for the median of 10 runs, on all cores, of a machine where a fixed
 calibration program takes a known time. On a slower machine the limit grows
 with the calibration's time, and the output shows it as `:limit-ms`.
 
-Your file holds only `defn` and `record` forms: each obligation, and any
-helpers and record types you want. Do not define a name the spec gives a
+Your file holds only `defn`, `record` and `enum` forms: each obligation, and
+any helpers and types you want. Do not define a name the spec gives a
 body, such as `main`, a type the spec declares, or the name of a builtin or
 special form. You may call the fixed code and use the types of the spec.
 
@@ -31,9 +31,10 @@ special form. You may call the fixed code and use the types of the spec.
 ```
 
 - Comments start with `;`. Types are `i64`, `Bool`, `Str`, `(Vec T)`,
-  `(Fn [T ...] R)` and records. Every parameter and the return type need one.
+  `(Fn [T ...] R)`, records and enums. Every parameter and the return type
+  need one.
 - Special forms: `(if C A B)` with both branches, `(let [x E y F] BODY)`,
-  `(fn [x] BODY)`, `(do E ...)`, `(and ...)`, `(or ...)`.
+  `(fn [x] BODY)`, `(do E ...)`, `(and ...)`, `(or ...)`, `(match E ARM ...)`.
 - `+ - * / mod` work on `i64`. Overflow and division by zero are errors.
   Comparisons are `= < <= > >=`; `not` negates.
 - Vectors are immutable: `[1 2 3]`, `(vec 1 2 3)`, `(len v)`, `(get v i)`,
@@ -49,6 +50,17 @@ special form. You may call the fixed code and use the types of the spec.
   the declaration. `(Order.id o)` reads a field, and `Order.id` is a function
   you can pass to `map`. `(Order.with o :id 2)` is a copy with some fields
   replaced, also in that order. `=` compares all fields.
+- `(enum Acct (Open [balance : i64]) (Closed []))` declares a type whose
+  values are made by one of its constructors: `(Acct.Open :balance 0)` or
+  `(Acct.Closed)`, with every field in the order of the declaration.
+  Constructor names start with a capital letter. `=` compares the
+  constructor and its fields.
+- `(match s (Acct.Open [:balance b] E1) (Acct.Closed [] E2))` takes a value
+  apart. Write one arm for each constructor, in the order of the
+  declaration; there is no `_`, and a missing arm is a type error. An arm
+  names the fields it uses, in the order of the declaration, and may leave
+  some out. A record has one arm: `(match o (Order [:tags ts] E))`. The last
+  step of an arm is in tail position, as the branches of an `if` are.
 - There are no loops; use recursion. Calls nested deeper than 200,000 are an
   error, and a plain tail call nests too. One form does not nest: a function
   whose last step is `(cons x (f ...))`, where `f` is the function itself,

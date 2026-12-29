@@ -9,7 +9,7 @@
 //! parameter without an annotation, a function pulled out of a vector) the
 //! checker assumes `io`, the only effect a builtin performs.
 
-use crate::ast::{EffectSet, Expr, ExprKind, FnDecl, Module, Type};
+use crate::ast::{Arm, EffectSet, Expr, ExprKind, FnDecl, Module, Type};
 use crate::builtin::Builtin;
 use crate::diag::{Diag, ErrorKind};
 use crate::sexp::Pos;
@@ -152,6 +152,12 @@ impl Walker<'_> {
         self.env.iter().rev().find(|(k, _)| k == n).map(|(_, fx)| fx.clone()).unwrap_or_default()
     }
 
+    /// Runs `f` with the locals of a `match` arm in scope. They hold fields,
+    /// which hold no functions.
+    fn in_arm<T>(&mut self, arm: &Arm, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.with_locals(arm.binds.iter().map(|(_, n)| (n.clone(), Fx::new())).collect(), f)
+    }
+
     fn with_locals<T>(&mut self, binds: Vec<(String, Fx)>, f: impl FnOnce(&mut Self) -> T) -> T {
         let depth = self.env.len();
         self.env.extend(binds);
@@ -214,6 +220,14 @@ impl Walker<'_> {
             },
             // A record holds no functions, and reading a field performs nothing.
             ExprKind::Make(..) | ExprKind::With(..) | ExprKind::Getter(..) => Fx::new(),
+            ExprKind::Match(_, _, arms) => {
+                let mut fx = Fx::new();
+                for arm in arms {
+                    let lat = self.in_arm(arm, |w| w.latent(&arm.body));
+                    union(&mut fx, lat);
+                }
+                fx
+            }
             ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::VecLit(_) | ExprKind::And(_) | ExprKind::Or(_) => Fx::new(),
         }
     }
@@ -230,9 +244,16 @@ impl Walker<'_> {
             | ExprKind::Builtin(_)
             | ExprKind::Getter(..)
             | ExprKind::Lambda(..) => {}
-            ExprKind::VecLit(es) | ExprKind::Do(es) | ExprKind::And(es) | ExprKind::Or(es) | ExprKind::Make(_, es) => {
+            ExprKind::VecLit(es) | ExprKind::Do(es) | ExprKind::And(es) | ExprKind::Or(es) | ExprKind::Make(_, _, es) => {
                 for x in es {
                     union(&mut fx, self.eval(x));
+                }
+            }
+            ExprKind::Match(of, _, arms) => {
+                union(&mut fx, self.eval(of));
+                for arm in arms {
+                    let arm_fx = self.in_arm(arm, |w| w.eval(&arm.body));
+                    union(&mut fx, arm_fx);
                 }
             }
             ExprKind::With(_, base, new) => {
@@ -370,6 +391,17 @@ mod tests {
             assert_eq!(inferred(&format!("{} (defn f [p : P] -> P {})", decl, body), "f"), "[io]", "{}", body);
         }
         assert_eq!(inferred(&format!("{} (defn f [ps : (Vec P)] -> (Vec i64) (map P.x ps))", decl), "f"), "[]");
+    }
+
+    #[test]
+    fn effects_in_a_match_count() {
+        let decl = "(enum A (X [n : i64]) (Y []))";
+        for body in ["(match (do (print 1) a) (A.X [] 0) (A.Y [] 1))", "(match a (A.X [:n n] n) (A.Y [] (print 1)))", "(A.X :n (print 1))"]
+        {
+            let ret = if body.starts_with("(A.X") { "A" } else { "i64" };
+            assert_eq!(inferred(&format!("{} (defn f [a : A] -> {} {})", decl, ret, body), "f"), "[io]", "{}", body);
+        }
+        assert_eq!(inferred(&format!("{} (defn f [a : A] -> i64 (match a (A.X [:n n] n) (A.Y [] 1)))", decl), "f"), "[]");
     }
 
     #[test]

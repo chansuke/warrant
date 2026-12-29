@@ -7,7 +7,7 @@
 //! A window that shrinks below a quarter of its buffer is copied out, so a
 //! small slice does not keep a large buffer alive.
 
-use crate::ast::Record;
+use crate::ast::TypeDef;
 use crate::builtin::Builtin;
 use crate::ir::Lambda;
 use std::sync::Arc;
@@ -18,17 +18,20 @@ pub enum Value {
     Bool(bool),
     Str(Arc<str>),
     Vec(Vector),
-    Record(Arc<Data>),
+    /// A record or an enum.
+    Data(Arc<Data>),
     Closure(Arc<Closure>),
     Func(usize),
     Builtin(Builtin),
-    /// The function that reads a field.
-    Getter(Arc<Record>, usize),
+    /// The function that reads a field of a record.
+    Getter(Arc<TypeDef>, usize),
 }
 
-/// A record.
+/// A value of a record or an enum.
 pub struct Data {
-    pub(crate) ty: Arc<Record>,
+    pub(crate) ty: Arc<TypeDef>,
+    /// The number of the constructor that made it: 0 for a record.
+    pub(crate) ctor: usize,
     pub(crate) fields: Vec<Value>,
 }
 
@@ -50,11 +53,20 @@ impl Data {
     /// Replaces some fields, in place when nothing else refers to `self`.
     pub(crate) fn with(mut self: Arc<Self>, new: impl Iterator<Item = (usize, Value)>) -> Arc<Data> {
         if Arc::get_mut(&mut self).is_none() {
-            self = Arc::new(Data { ty: self.ty.clone(), fields: self.fields.clone() });
+            self = Arc::new(Data { ty: self.ty.clone(), ctor: self.ctor, fields: self.fields.clone() });
         }
         let d = Arc::get_mut(&mut self).expect("unique, or just copied");
         new.for_each(|(i, v)| d.fields[i] = v);
         self
+    }
+
+    /// Reads the fields `which`, in order, moving them out when nothing
+    /// else refers to `self`.
+    pub(crate) fn take(mut self: Arc<Self>, which: impl Iterator<Item = usize>) -> Vec<Value> {
+        match Arc::get_mut(&mut self) {
+            Some(d) => which.map(|i| std::mem::replace(&mut d.fields[i], DEAD)).collect(),
+            None => which.map(|i| self.fields[i].clone()).collect(),
+        }
     }
 }
 
@@ -76,7 +88,7 @@ impl Drop for Closure {
 /// `Arc::into_inner` hands the contents to exactly one of the owners that
 /// let go, so this holds when owners on several threads drop at once.
 fn free_nested(values: &mut Vec<Value>) {
-    if !values.iter().any(|v| matches!(v, Value::Vec(_) | Value::Record(_) | Value::Closure(_))) {
+    if !values.iter().any(|v| matches!(v, Value::Vec(_) | Value::Data(_) | Value::Closure(_))) {
         return;
     }
     let mut work = std::mem::take(values);
@@ -87,7 +99,7 @@ fn free_nested(values: &mut Vec<Value>) {
                     work.append(&mut elems);
                 }
             }
-            Value::Record(d) => {
+            Value::Data(d) => {
                 if let Some(mut d) = Arc::into_inner(d) {
                     work.append(&mut d.fields);
                 }
@@ -267,12 +279,14 @@ mod tests {
     /// Records nest this deep only without type checking, inside vectors.
     #[test]
     fn a_deep_chain_of_records_is_freed_without_recursion() {
-        use super::{Arc, Data, Record, Value, Vector};
-        let ty = Arc::new(Record { name: "R".into(), fields: vec![("v".into(), crate::ast::Type::I64)] });
+        use super::{Arc, Data, Value, Vector};
+        use crate::ast::{Ctor, Type, TypeDef};
+        let ctors = vec![Ctor { name: "R".into(), fields: vec![("v".into(), Type::I64)] }];
+        let ty = Arc::new(TypeDef { name: "R".into(), is_enum: false, ctors });
         let chain = move || {
             let mut v = Value::Int(0);
             for _ in 0..300_000 {
-                v = Value::Record(Arc::new(Data { ty: ty.clone(), fields: vec![Value::Vec(Vector::new(vec![v]))] }));
+                v = Value::Data(Arc::new(Data { ty: ty.clone(), ctor: 0, fields: vec![Value::Vec(Vector::new(vec![v]))] }));
             }
         };
         std::thread::Builder::new().stack_size(64 << 10).spawn(chain).unwrap().join().unwrap();

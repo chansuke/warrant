@@ -2,7 +2,7 @@
 //! slots, every call names its callee kind, and a function carries only the
 //! clauses `contracts::Checks` keeps: an erased clause is not compiled.
 
-use crate::ast::{Budget, Clause as AstClause, Expr, ExprKind, FnIdx, Module, Record};
+use crate::ast::{Budget, Clause as AstClause, Expr, ExprKind, FnIdx, Module, TypeDef};
 use crate::builtin::Builtin;
 use crate::contracts::Checks;
 use crate::effects;
@@ -34,14 +34,18 @@ pub enum Node {
     CallGlobal(FnIdx, Vec<Node>),
     CallBuiltin(Builtin, Vec<Node>),
     CallValue(Box<Node>, Vec<Node>),
-    /// A record from a value for each field.
-    Make(Arc<Record>, Vec<Node>),
-    With(Arc<Record>, Box<Node>, Vec<(usize, Node)>),
-    /// Reads a field. When nothing else refers to the record, the field is
-    /// moved out.
-    Field(Arc<Record>, usize, Box<Node>),
+    /// A value of constructor `usize`, from a value for each field.
+    Make(Arc<TypeDef>, usize, Vec<Node>),
+    With(Arc<TypeDef>, Box<Node>, Vec<(usize, Node)>),
+    /// Reads a field of a record. When nothing else refers to the record,
+    /// the field is moved out.
+    Field(Arc<TypeDef>, usize, Box<Node>),
     /// The function that reads a field, used as a value.
-    Getter(Arc<Record>, usize),
+    Getter(Arc<TypeDef>, usize),
+    /// Runs the arm of the constructor that made the value, one arm for
+    /// each constructor in order. The fields an arm names are moved out when
+    /// nothing else refers to the value.
+    Match(Box<Node>, Arc<TypeDef>, Vec<Arm>),
     /// `(cons head (f args...))` in tail position of `f` itself, which has
     /// no ensures to check (D29). The runtime loops instead of recursing.
     ConsTail(Box<Node>, Vec<Node>),
@@ -49,6 +53,12 @@ pub enum Node {
     /// (D30). The runtime may evaluate the arguments from `split` on in a
     /// forked task while it evaluates the ones before.
     Fork(Box<Fork>),
+}
+
+pub struct Arm {
+    /// Each field the arm names, and the slot it goes in.
+    pub binds: Vec<(usize, Slot)>,
+    pub body: Node,
 }
 
 pub struct Fork {
@@ -240,7 +250,21 @@ impl Compiler {
                 Node::Lambda(Arc::new(Lambda { params, captures: f.captures, frame: f.size, body }))
             }
             ExprKind::Do(es) => Node::Do(self.exprs(es)),
-            ExprKind::Make(r, values) => Node::Make(r.clone(), self.exprs(values)),
+            ExprKind::Make(t, c, values) => Node::Make(t.clone(), *c, self.exprs(values)),
+            ExprKind::Match(of, t, arms) => {
+                let of = Box::new(self.expr(of));
+                let arms = arms
+                    .iter()
+                    .map(|a| {
+                        let depth = self.frames.last().expect("a frame is open").names.len();
+                        let binds = a.binds.iter().map(|(i, n)| (*i, self.bind(n))).collect();
+                        let body = self.expr(&a.body);
+                        self.frames.last_mut().expect("a frame is open").names.truncate(depth);
+                        Arm { binds, body }
+                    })
+                    .collect();
+                Node::Match(of, t.clone(), arms)
+            }
             ExprKind::With(r, base, new) => {
                 let base = Box::new(self.expr(base));
                 Node::With(r.clone(), base, new.iter().map(|(i, e)| (*i, self.expr(e))).collect())
@@ -297,12 +321,28 @@ fn last_uses(n: &mut Node, live: &mut [bool]) {
         | Node::Or(es)
         | Node::CallGlobal(_, es)
         | Node::CallBuiltin(_, es)
-        | Node::Make(_, es) => seq(es, live),
+        | Node::Make(_, _, es) => seq(es, live),
         Node::With(_, base, new) => {
             for (_, e) in new.iter_mut().rev() {
                 last_uses(e, live);
             }
             last_uses(base, live);
+        }
+        // One arm runs, as one branch of an `if` does.
+        Node::Match(of, _, arms) => {
+            let mut after = vec![false; live.len()];
+            for arm in arms.iter_mut() {
+                let mut l = live.to_vec();
+                last_uses(&mut arm.body, &mut l);
+                for (_, s) in &arm.binds {
+                    l[*s] = false;
+                }
+                for (a, x) in after.iter_mut().zip(l) {
+                    *a |= x;
+                }
+            }
+            live.copy_from_slice(&after);
+            last_uses(of, live);
         }
         Node::Field(_, _, of) => last_uses(of, live),
         Node::CallValue(f, args) | Node::ConsTail(f, args) => {
@@ -332,6 +372,11 @@ fn cons_tails(n: &mut Node, me: FnIdx, params: usize) {
         Node::Let(_, body) | Node::Do(body) => {
             if let Some(last) = body.last_mut() {
                 cons_tails(last, me, params);
+            }
+        }
+        Node::Match(_, _, arms) => {
+            for arm in arms {
+                cons_tails(&mut arm.body, me, params);
             }
         }
         Node::CallBuiltin(Builtin::Cons, args) if matches!(args.as_slice(), [_, Node::CallGlobal(f, a)] if *f == me && a.len() == params) =>
@@ -379,9 +424,15 @@ fn forks(n: &mut Node, pure: &[bool]) {
             let call = std::mem::replace(n, Node::Bool(false));
             *n = Node::Fork(Box::new(Fork { call, split, copy }));
         }
-        Node::VecLit(es) | Node::Do(es) | Node::And(es) | Node::Or(es) | Node::Make(_, es) => {
+        Node::VecLit(es) | Node::Do(es) | Node::And(es) | Node::Or(es) | Node::Make(_, _, es) => {
             for e in es {
                 forks(e, pure);
+            }
+        }
+        Node::Match(of, _, arms) => {
+            forks(of, pure);
+            for arm in arms {
+                forks(&mut arm.body, pure);
             }
         }
         Node::With(_, base, new) => {
@@ -444,7 +495,8 @@ fn is_pure(n: &Node, pure: &[bool]) -> bool {
         Node::Global(f) => pure[*f],
         Node::Builtin(b) => *b != Builtin::Print,
         Node::Lambda(l) => all(&l.body),
-        Node::VecLit(es) | Node::Do(es) | Node::And(es) | Node::Or(es) | Node::Make(_, es) => all(es),
+        Node::VecLit(es) | Node::Do(es) | Node::And(es) | Node::Or(es) | Node::Make(_, _, es) => all(es),
+        Node::Match(of, _, arms) => is_pure(of, pure) && arms.iter().all(|a| is_pure(&a.body, pure)),
         Node::With(_, base, new) => is_pure(base, pure) && new.iter().all(|(_, e)| is_pure(e, pure)),
         Node::Field(_, _, of) => is_pure(of, pure),
         Node::If(c, t, f) => is_pure(c, pure) && is_pure(t, pure) && is_pure(f, pure),
@@ -485,7 +537,13 @@ fn reads(n: &Node, out: &mut Vec<(Slot, bool)>) {
         | Node::Or(es)
         | Node::CallGlobal(_, es)
         | Node::CallBuiltin(_, es)
-        | Node::Make(_, es) => all(es, out),
+        | Node::Make(_, _, es) => all(es, out),
+        Node::Match(of, _, arms) => {
+            reads(of, out);
+            for arm in arms {
+                reads(&arm.body, out);
+            }
+        }
         Node::With(_, base, new) => {
             reads(base, out);
             for (_, e) in new {

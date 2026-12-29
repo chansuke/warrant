@@ -6,10 +6,10 @@
 //! dynamically and transitively: `print` fails if any function on the call
 //! stack declares effects without `io`. Integer arithmetic is checked.
 
-use crate::ast::Record;
+use crate::ast::TypeDef;
 use crate::builtin::Builtin;
 use crate::diag::{ErrorKind, RtError};
-use crate::ir::{Clause, Fn, Fork, Node, Program};
+use crate::ir::{Arm, Clause, Fn, Fork, Node, Program};
 use crate::profile::{ForkTimes, Profiler};
 use crate::sexp::{flat, quote_str};
 use crate::value::{Closure, Copied, Data, Value, Vector};
@@ -86,10 +86,10 @@ impl Program {
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => quote_str(s),
             Value::Vec(xs) => format!("[{}]", xs.as_slice().iter().map(|x| self.show(x)).collect::<Vec<_>>().join(" ")),
-            Value::Record(d) => {
-                let fields = d.ty.fields.iter().zip(&d.fields);
+            Value::Data(d) => {
+                let fields = d.ty.ctors[d.ctor].fields.iter().zip(&d.fields);
                 let shown: String = fields.map(|((name, _), v)| format!(" :{} {}", name, self.show(v))).collect();
-                format!("({}{})", d.ty.name, shown)
+                format!("({}{})", d.ty.ctor_name(d.ctor), shown)
             }
             Value::Getter(r, i) => format!("#<fn {}>", r.getter(*i)),
             Value::Closure(_) => "#<fn>".into(),
@@ -109,7 +109,8 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Bool(_) => "bool",
         Value::Str(_) => "str",
         Value::Vec(_) => "vec",
-        Value::Record(_) => "record",
+        Value::Data(d) if d.ty.is_enum => "enum",
+        Value::Data(_) => "record",
         Value::Closure(_) | Value::Func(_) | Value::Builtin(_) | Value::Getter(..) => "fn",
     }
 }
@@ -120,7 +121,9 @@ fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Vec(x), Value::Vec(y)) => x.len() == y.len() && x.as_slice().iter().zip(y.as_slice()).all(|(p, q)| values_eq(p, q)),
-        (Value::Record(x), Value::Record(y)) => Arc::ptr_eq(&x.ty, &y.ty) && x.fields.iter().zip(&y.fields).all(|(p, q)| values_eq(p, q)),
+        (Value::Data(x), Value::Data(y)) => {
+            Arc::ptr_eq(&x.ty, &y.ty) && x.ctor == y.ctor && x.fields.iter().zip(&y.fields).all(|(p, q)| values_eq(p, q))
+        }
         _ => false,
     }
 }
@@ -152,13 +155,20 @@ fn take_vec(v: &mut Value, op: &str) -> R<Vector> {
     }
 }
 
-/// `v` as a record of type `r`. The type checker makes sure of it; a run
+/// `v` as a value of type `r`. The type checker makes sure of it; a run
 /// without it finds out here.
-fn record(v: Value, r: &Arc<Record>, op: impl FnOnce() -> String) -> R<Arc<Data>> {
+fn record(v: Value, r: &Arc<TypeDef>, op: impl FnOnce() -> String) -> R<Arc<Data>> {
     match v {
-        Value::Record(d) if Arc::ptr_eq(&d.ty, r) => Ok(d),
-        Value::Record(d) => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects {}, got {}", op(), r.name, d.ty.name))),
+        Value::Data(d) if Arc::ptr_eq(&d.ty, r) => Ok(d),
+        Value::Data(d) => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects {}, got {}", op(), r.name, d.ty.name))),
         o => Err(RtError::new(ErrorKind::Type, format!("({} ...) expects {}, got {}", op(), r.name, type_name(&o)))),
+    }
+}
+
+/// Releases the fields an arm bound when it ends, as `let` does.
+fn leave_arm(arm: &Arm, frame: &mut [Value]) {
+    for (_, slot) in &arm.binds {
+        frame[*slot] = UNSET;
     }
 }
 
@@ -332,9 +342,15 @@ impl<'p> Interp<'p> {
                 let args = self.eval_all(args, frame)?;
                 self.apply(&f, args)
             }
-            Node::Make(r, values) => {
+            Node::Make(t, c, values) => {
                 let fields = self.eval_all(values, frame)?;
-                Ok(Value::Record(Arc::new(Data { ty: r.clone(), fields })))
+                Ok(Value::Data(Arc::new(Data { ty: t.clone(), ctor: *c, fields })))
+            }
+            Node::Match(of, t, arms) => {
+                let arm = self.enter_arm(of, t, arms, frame)?;
+                let r = self.eval(&arm.body, frame);
+                leave_arm(arm, frame);
+                r
             }
             Node::With(r, base, new) => {
                 let base = self.eval(base, frame)?;
@@ -343,7 +359,7 @@ impl<'p> Interp<'p> {
                     vals.push((*i, self.eval(e, frame)?));
                 }
                 let base = record(base, r, || format!("{}.with", r.name))?;
-                Ok(Value::Record(base.with(vals.into_iter())))
+                Ok(Value::Data(base.with(vals.into_iter())))
             }
             Node::Field(r, i, of) => {
                 let of = self.eval(of, frame)?;
@@ -370,6 +386,18 @@ impl<'p> Interp<'p> {
         }
     }
 
+    /// Evaluates the value a `match` takes apart and binds the fields its
+    /// arm names, moving them out when nothing else refers to the value.
+    fn enter_arm<'n>(&mut self, of: &Node, t: &Arc<TypeDef>, arms: &'n [Arm], frame: &mut [Value]) -> R<&'n Arm> {
+        let v = self.eval(of, frame)?;
+        let d = record(v, t, || "match".into())?;
+        let arm = &arms[d.ctor];
+        for ((_, slot), v) in arm.binds.iter().zip(d.take(arm.binds.iter().map(|(i, _)| *i))) {
+            frame[*slot] = v;
+        }
+        Ok(arm)
+    }
+
     fn cond(&mut self, c: &Node, frame: &mut [Value]) -> R<bool> {
         match self.eval(c, frame)? {
             Value::Bool(b) => Ok(b),
@@ -393,6 +421,12 @@ impl<'p> Interp<'p> {
                 for (slot, _) in binds {
                     frame[*slot] = UNSET;
                 }
+                r
+            }
+            Node::Match(of, t, arms) => {
+                let arm = self.enter_arm(of, t, arms, frame)?;
+                let r = self.eval_tail(&arm.body, frame);
+                leave_arm(arm, frame);
                 r
             }
             Node::Do(es) => self.eval_tail_seq(es, frame),
