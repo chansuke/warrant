@@ -15,12 +15,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::ast::{CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Record, Type};
+use crate::ast::{Arm, CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, LambdaParam, Module, Type, TypeDef};
 use crate::builtin::Builtin;
 use crate::sexp::Pos;
 use crate::smt::{
-    default_array, eq_fn, field_sel, int_lit, make_record, quote_sym, record_decl, record_sort, sort, str_lit, vec_decl, vec_sort, COUNTS,
-    I64_MIN, MAX_LEN, PRELUDE,
+    default_array, eq_fn, field_sel, int_lit, is_ctor, make_record, quote_sym, record_decl, record_sort, sort, str_lit, vec_decl, vec_sort,
+    COUNTS, I64_MIN, MAX_LEN, PRELUDE,
 };
 use crate::types::{Ty, TypeInfo};
 
@@ -203,6 +203,14 @@ fn names_function(e: &Expr, held: &[&str]) -> bool {
             let held: Vec<&str> = held.iter().copied().filter(|h| ps.iter().all(|p| p.name != *h)).collect();
             body.iter().any(|b| names_function(b, &held))
         }
+        // A field holds no function, and hides one of the same name.
+        ExprKind::Match(of, _, arms) => {
+            names_function(of, held)
+                || arms.iter().any(|a| {
+                    let held: Vec<&str> = held.iter().copied().filter(|h| a.binds.iter().all(|(_, n)| n != h)).collect();
+                    names_function(&a.body, &held)
+                })
+        }
         _ => e.children().into_iter().any(|c| names_function(c, held)),
     }
 }
@@ -333,6 +341,14 @@ fn find_escaping<'e>(e: &'e Expr, called: bool, scope: &mut Vec<(&'e str, Option
                 find_escaping(a, applies && i == 0, scope, out);
             }
         }
+        ExprKind::Match(of, _, arms) => {
+            find_escaping(of, false, scope, out);
+            for a in arms {
+                scope.extend(a.binds.iter().map(|(_, n)| (n.as_str(), None)));
+                find_escaping(&a.body, false, scope, out);
+                scope.truncate(depth);
+            }
+        }
         _ => e.children().into_iter().for_each(|x| find_escaping(x, false, scope, out)),
     }
     scope.truncate(depth);
@@ -355,7 +371,7 @@ enum FnV<'a> {
     Global(FnIdx),
     Builtin(Builtin),
     /// Reads a field.
-    Getter(Arc<Record>, usize),
+    Getter(Arc<TypeDef>, usize),
     /// A function parameter: nothing is known about it but its type.
     Unknown,
 }
@@ -375,11 +391,12 @@ enum VecOp {
     Ite(String, String, String),
 }
 
-/// How a record term was built, so that reading a field gives the term the
-/// field was made from, with what is known of it (`VecOp`).
+/// How a record or enum term was built, so that reading a field gives the
+/// term the field was made from, with what is known of it (`VecOp`).
 #[derive(Clone)]
 enum RecordOp {
-    Make(Vec<String>),
+    /// The constructor, and the fields.
+    Make(usize, Vec<String>),
     Ite(String, String, String),
 }
 
@@ -450,7 +467,7 @@ impl<'a> Exec<'a> {
     fn vs(&mut self, t: &Ty) -> Option<String> {
         let Ty::Vec(elem) = t else { return None };
         let s = vec_sort(elem)?;
-        if matches!(**elem, Ty::Vec(_) | Ty::Record(_)) {
+        if matches!(**elem, Ty::Vec(_) | Ty::Data(_)) {
             let inner = self.sort(elem)?;
             self.declare(&s, || vec_decl(&inner));
         }
@@ -458,10 +475,10 @@ impl<'a> Exec<'a> {
     }
 
     fn sort(&mut self, t: &Ty) -> Option<String> {
-        if let Ty::Record(r) = t {
+        if let Ty::Data(r) = t {
             let s = record_sort(r);
             if !self.sorts.iter().any(|(name, _)| *name == s) {
-                for (_, t) in &r.fields {
+                for t in r.field_types() {
                     self.sort(&Ty::from_type(t));
                 }
                 let decl = record_decl(r)?;
@@ -573,25 +590,37 @@ impl<'a> Exec<'a> {
                 }
                 v
             }
-            Ty::Record(r) => {
-                let fields = r.fields.iter().enumerate();
-                fields.flat_map(|(i, (_, t))| self.range_facts(&format!("({} {})", field_sel(r, i), term), &Ty::from_type(t))).collect()
+            Ty::Data(r) => {
+                let mut v = Vec::new();
+                for (c, ctor) in r.ctors.iter().enumerate() {
+                    let mut of_ctor = Vec::new();
+                    for (i, (_, t)) in ctor.fields.iter().enumerate() {
+                        of_ctor.extend(self.range_facts(&format!("({} {})", field_sel(r, c, i), term), &Ty::from_type(t)));
+                    }
+                    // The fields of another constructor have no meaning.
+                    if r.is_enum && !of_ctor.is_empty() {
+                        of_ctor = vec![format!("(=> {} (and {}))", is_ctor(r, c, term), of_ctor.join(" "))];
+                    }
+                    v.extend(of_ctor);
+                }
+                v
             }
             _ => Vec::new(),
         }
     }
 
-    /// Field `i` of the record `term`.
-    fn field(&mut self, r: &Record, i: usize, term: &str) -> String {
-        let t = Ty::from_type(&r.fields[i].1);
+    /// Field `i` of constructor `c` of `term`. Only meaningful where `term`
+    /// was made by `c`.
+    fn field(&mut self, r: &TypeDef, c: usize, i: usize, term: &str) -> String {
+        let t = Ty::from_type(&r.ctors[c].fields[i].1);
         match self.record_ops.get(term).cloned() {
-            Some(RecordOp::Make(fields)) => fields[i].clone(),
-            Some(RecordOp::Ite(c, a, b)) => {
-                let (a, b) = (self.field(r, i, &a), self.field(r, i, &b));
-                self.ite(c, a, b, &t)
+            Some(RecordOp::Make(k, fields)) if k == c => fields[i].clone(),
+            Some(RecordOp::Ite(cond, a, b)) => {
+                let (a, b) = (self.field(r, c, i, &a), self.field(r, c, i, &b));
+                self.ite(cond, a, b, &t)
             }
-            None => {
-                let read = format!("({} {})", field_sel(r, i), term);
+            _ => {
+                let read = format!("({} {})", field_sel(r, c, i), term);
                 if is_constant(term) || self.counted.get(term).is_some_and(|n| n == term) {
                     // As good as a constant for `counts_of`.
                     self.counted.insert(read.clone(), read.clone());
@@ -601,18 +630,53 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn make_record(&mut self, r: &Arc<Record>, fields: Vec<String>) -> V<'a> {
-        self.sort(&Ty::Record(r.clone()));
-        let term = make_record(r, &fields);
-        self.record_ops.insert(term.clone(), RecordOp::Make(fields));
+    fn make_record(&mut self, r: &Arc<TypeDef>, c: usize, fields: Vec<String>) -> V<'a> {
+        self.sort(&Ty::Data(r.clone()));
+        let term = make_record(r, c, &fields);
+        self.record_ops.insert(term.clone(), RecordOp::Make(c, fields));
         V::T(term)
+    }
+
+    /// `(match of arms...)`: each arm under the assumption that its
+    /// constructor made the value, the last one too, so that its VCs do not
+    /// hold vacuously or fail on a value it never sees.
+    fn match_(&mut self, of: &'a Expr, r: &Arc<TypeDef>, arms: &'a [Arm], t: &Ty, env: &mut Env<'a>) -> V<'a> {
+        let term = match self.eval(of, env) {
+            V::T(term) => Some(term),
+            _ => None,
+        };
+        let mut vals = Vec::new();
+        for (c, arm) in arms.iter().enumerate() {
+            let depth = env.len();
+            let cond = term.as_ref().map(|s| is_ctor(r, c, s));
+            for (i, n) in &arm.binds {
+                let v = match &term {
+                    Some(s) => V::T(self.field(r, c, *i, s)),
+                    None => self.fresh_val(&Ty::from_type(&r.ctors[c].fields[*i].1), "field"),
+                };
+                env.push((n.clone(), v));
+            }
+            let v = match (&cond, r.is_enum) {
+                (Some(cond), true) => self.under(cond, |x| x.eval(&arm.body, env)),
+                _ => self.eval(&arm.body, env),
+            };
+            env.truncate(depth);
+            vals.push((cond, v));
+        }
+        let mut vals = vals.into_iter().rev();
+        let Some((_, V::T(mut out))) = vals.next() else { return self.fresh_val(t, "match") };
+        for (cond, v) in vals {
+            let (Some(cond), V::T(v)) = (cond, v) else { return self.fresh_val(t, "match") };
+            out = self.ite(cond, v, out, t);
+        }
+        V::T(out)
     }
 
     fn ite(&mut self, c: String, a: String, b: String, t: &Ty) -> String {
         let term = format!("(ite {} {} {})", c, a, b);
         match t {
             Ty::Vec(_) => drop(self.vec_ops.insert(term.clone(), VecOp::Ite(c, a, b))),
-            Ty::Record(_) => drop(self.record_ops.insert(term.clone(), RecordOp::Ite(c, a, b))),
+            Ty::Data(_) => drop(self.record_ops.insert(term.clone(), RecordOp::Ite(c, a, b))),
             _ => {}
         }
         term
@@ -888,7 +952,7 @@ impl<'a> Exec<'a> {
             V::F(FnV::Global(i)) => self.call_global(i, args, at, false),
             V::F(FnV::Builtin(b)) => self.builtin(b, args, &ps, &ret, at),
             V::F(FnV::Getter(r, i)) => match &args[..] {
-                [V::T(x)] => V::T(self.field(&r, i, x)),
+                [V::T(x)] => V::T(self.field(&r, 0, i, x)),
                 _ => self.fresh_val(&ret, "field"),
             },
             V::F(FnV::Unknown) | V::Opaque | V::T(_) => self.fresh_val(&ret, "call"),
@@ -969,10 +1033,10 @@ impl<'a> Exec<'a> {
             }
             ExprKind::Do(es) => self.eval_seq(es, env),
             ExprKind::Getter(r, i) => V::F(FnV::Getter(r.clone(), *i)),
-            ExprKind::Make(r, values) => {
+            ExprKind::Make(r, c, values) => {
                 let vals: Vec<V<'a>> = values.iter().map(|x| self.eval(x, env)).collect();
                 match terms(vals) {
-                    Some(fields) => self.make_record(r, fields),
+                    Some(fields) => self.make_record(r, *c, fields),
                     None => self.fresh_val(&t, "record"),
                 }
             }
@@ -980,12 +1044,13 @@ impl<'a> Exec<'a> {
                 let base = self.eval(base, env);
                 let vals: Vec<V<'a>> = new.iter().map(|(_, x)| self.eval(x, env)).collect();
                 let (V::T(base), Some(vals)) = (base, terms(vals)) else { return self.fresh_val(&t, "record") };
-                let mut fields: Vec<String> = (0..r.fields.len()).map(|i| self.field(r, i, &base)).collect();
+                let mut fields: Vec<String> = (0..r.fields().len()).map(|i| self.field(r, 0, i, &base)).collect();
                 for ((i, _), v) in new.iter().zip(vals) {
                     fields[*i] = v;
                 }
-                self.make_record(r, fields)
+                self.make_record(r, 0, fields)
             }
+            ExprKind::Match(of, r, arms) => self.match_(of, r, arms, &t, env),
             ExprKind::And(es) => self.junction(es, env, true),
             ExprKind::Or(es) => self.junction(es, env, false),
             ExprKind::Call(f, args) => {
@@ -1278,7 +1343,7 @@ impl<'a> Exec<'a> {
 fn has_range(t: &Ty) -> bool {
     match t {
         Ty::I64 | Ty::Vec(_) => true,
-        Ty::Record(r) => r.fields.iter().any(|(_, t)| has_range(&Ty::from_type(t))),
+        Ty::Data(r) => r.field_types().any(|t| has_range(&Ty::from_type(t))),
         _ => false,
     }
 }
@@ -1487,6 +1552,103 @@ mod tests {
             let ens = v.iter().find(|(_, k, _)| k == "ensures :clause 0").expect("an ensures VC");
             assert!(!ens.2.starts_with("proved") && !ens.2.contains("rejected"), "{}: {:?}", claim, v);
         }
+    }
+
+    const ENUMS: &str = "(enum Acct (Open [balance : i64]) (Closed []))
+        (enum Cmd (Deposit [amount : i64]) (Withdraw [amount : i64]) (Close []))
+        (enum Tag (Ints [v : (Vec i64)]) (Name [s : Str]))
+        (enum Span (Range [lo : i64 hi : i64]) (Empty []))
+        (record Box [a : Acct n : i64])
+        (defn ok? [s : Acct] -> Bool
+          (:ensures (= result (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true))))
+          (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true)))";
+
+    #[test]
+    fn enums_and_matches_are_encoded() {
+        for src in [
+            // The balance stays at zero or above (§5.5 of M4_DESIGN).
+            "(defn step [s : Acct c : Cmd] -> Acct (:requires (ok? s)) (:ensures (ok? result))
+               (match s
+                 (Acct.Open [:balance b]
+                   (match c
+                     (Cmd.Deposit [:amount a] (if (and (>= a 0) (<= a 1000) (<= b 1000000)) (Acct.Open :balance (+ b a)) s))
+                     (Cmd.Withdraw [:amount a] (if (and (>= a 0) (<= a b)) (Acct.Open :balance (- b a)) s))
+                     (Cmd.Close [] (Acct.Closed))))
+                 (Acct.Closed [] s)))",
+            // Each arm knows which constructor made the value.
+            "(defn f [s : Acct] -> Bool (:ensures result) (match s (Acct.Open [] (not (= s (Acct.Closed)))) (Acct.Closed [] (= s (Acct.Closed)))))",
+            "(defn f [n : i64] -> i64 (:ensures (= result n)) (match (Acct.Open :balance n) (Acct.Open [:balance b] b) (Acct.Closed [] 0)))",
+            "(defn f [s : Acct] -> Bool (:ensures result) (= s s))",
+            // Each name an arm binds is its own field, also beside another of
+            // the same type.
+            "(defn f [a : i64 b : i64] -> Bool (:ensures result)
+               (match (Span.Range :lo a :hi b) (Span.Range [:lo x :hi y] (and (= x a) (= y b))) (Span.Empty [] false)))",
+            "(defn f [s : Span] -> i64 (:requires (match s (Span.Range [:lo x :hi y] (< x y)) (Span.Empty [] true))) (:ensures (= result 1))
+               (match s (Span.Range [:lo x :hi y] (if (< x y) 1 0)) (Span.Empty [] 1)))",
+            "(defn f [n : i64] -> Bool (:ensures result) (not (= (Acct.Open :balance n) (Acct.Closed))))",
+            // A field of an enum is in the range of its type.
+            "(defn f [s : Acct] -> i64 (match s (Acct.Open [:balance b] (if (> b 0) (- b 1) 0)) (Acct.Closed [] 0)))",
+            // Equal at run time, though the arrays differ past the end.
+            "(defn f [] -> Bool (:ensures result) (= (Tag.Ints :v (slice [1 2] 0 1)) (Tag.Ints :v [1])))",
+            "(defn f [t : Tag] -> i64 (:ensures (>= result 0))
+               (match t (Tag.Ints [:v v] (if (empty? v) 0 (len (rest v)))) (Tag.Name [:s s] 0)))",
+            // A record matched, inside another.
+            "(defn f [x : Box] -> Bool (:requires (ok? (Box.a x))) (:ensures result) (match x (Box [:a a] (ok? a))))",
+            // A call of `ok?` inside the `fn` of `all?` would not be followed,
+            // with i64 too (M4_DESIGN §11), so the match is written out.
+            "(defn f [xs : (Vec Acct)] -> Bool
+               (:requires (all? (fn [s] (match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true))) xs) (not (empty? xs)))
+               (:ensures result) (ok? (get xs 0)))",
+            // The arm that cannot run proves nothing false and fails nothing.
+            "(defn f [n : i64] -> i64 (:ensures (= result 1)) (match (Acct.Closed) (Acct.Open [] (/ 1 0)) (Acct.Closed [] 1)))",
+        ] {
+            assert_all(&format!("{} {}", ENUMS, src), "proved");
+        }
+    }
+
+    #[test]
+    fn wrong_claims_about_enums_are_not_proved() {
+        for claim in [
+            "(not (= (Tag.Ints :v (slice [1 2] 0 1)) (Tag.Ints :v [1])))",
+            "(= s (Acct.Closed))",
+            "(match s (Acct.Open [:balance b] (>= b 0)) (Acct.Closed [] true))",
+            "(match s (Acct.Open [] false) (Acct.Closed [] true))",
+            "(match s (Acct.Open [] true) (Acct.Closed [] false))",
+            "(match c (Cmd.Deposit [:amount a] (= a 0)) (Cmd.Withdraw [] true) (Cmd.Close [] true))",
+            "(match c (Cmd.Deposit [] true) (Cmd.Withdraw [:amount a] (>= a 0)) (Cmd.Close [] true))",
+            "(= (Tag.Name :s \"a\") (Tag.Name :s \"b\"))",
+            "(= (Cmd.Deposit :amount 1) (Cmd.Withdraw :amount 1))",
+        ] {
+            let src = format!("{} (defn f [s : Acct c : Cmd] -> Bool (:ensures result) {})", ENUMS, claim);
+            let Some(v) = verdicts(&src) else { return };
+            let ens = v.iter().find(|(f, k, _)| f == "f" && k == "ensures :clause 0").expect("an ensures VC");
+            assert!(!ens.2.starts_with("proved") && !ens.2.contains("rejected"), "{}: {:?}", claim, v);
+        }
+        // Without its check of the balance, `step` is wrong, and the
+        // counterexample is a program's own text.
+        let src = format!(
+            "{} (defn step [s : Acct c : Cmd] -> Acct (:requires (ok? s)) (:ensures (ok? result))
+               (match s (Acct.Open [:balance b] (match c (Cmd.Deposit [] s) (Cmd.Withdraw [:amount a] (Acct.Open :balance (- b (if (> a 0) a 0)))) (Cmd.Close [] s)))
+                        (Acct.Closed [] s)))",
+            ENUMS
+        );
+        let Some(v) = verdicts(&src) else { return };
+        let ens = v.iter().find(|(f, k, _)| f == "step" && k == "ensures :clause 0").expect("an ensures VC");
+        assert!(ens.2.starts_with("failed (s (Acct.Open :balance ") && ens.2.contains(" c (Cmd.Withdraw :amount "), "{:?}", v);
+    }
+
+    #[test]
+    fn a_counterexample_shows_enums() {
+        let src = format!(
+            "{} (defn f [x : Box t : Tag] -> Bool (:requires (= x (Box :a (Acct.Closed) :n 2)) (= t (Tag.Ints :v [3]))) (:ensures result) false)",
+            ENUMS
+        );
+        let Some(v) = verdicts(&src) else { return };
+        let want = "failed (x (Box :a (Acct.Closed) :n 2) t (Tag.Ints :v [3]))";
+        assert_eq!(
+            v.iter().filter(|(f, ..)| f == "f").cloned().collect::<Vec<_>>(),
+            [("f".into(), "ensures :clause 0".into(), want.into())]
+        );
     }
 
     #[test]

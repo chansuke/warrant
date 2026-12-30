@@ -92,6 +92,13 @@ fn case(r: &mut Rng) -> Case {
         decl = "(record P [a : i64 b : i64])\n";
         ens = format!("(let [p (P.with (P :a y :b x) :a x :b y) x (P.a p) y (P.b p)] {})", ens);
         body = format!("(let [p (P :a x :b y) x (P.a p) y (P.b (P.with p :a 0))] (P.b (P :a x :b {})))", body);
+    } else if r.below(3) == 0 {
+        // Or through an enum and a match, which takes the arm of the value
+        // it was made with.
+        decl = "(enum E (L [a : i64 b : i64]) (M [b : i64]) (N []))\n";
+        let ctor = ["(E.L :a x :b y)", "(E.M :b y)", "(E.N)"][r.below(3) as usize];
+        ens = format!("(match {} (E.L [:a x :b y] {e}) (E.M [:b y] {e}) (E.N [] {e}))", ctor, e = ens);
+        body = format!("(match (E.L :a x :b y) (E.L [:a x :b y] {}) (E.M [] 0) (E.N [] 0))", body);
     }
     let src = format!("{}(defn f [x : i64 y : i64] -> i64\n  (:requires {})\n  (:ensures {})\n  {})\n", decl, requires, ens, body);
     Case { src, x, y }

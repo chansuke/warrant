@@ -119,6 +119,15 @@ const SOUP: &[&str] = &[
     "(R :a 1)",
     ":a",
     "record",
+    "enum",
+    "match",
+    "E",
+    "E.X",
+    "(E.X :a 1)",
+    "(E.Y)",
+    "[:a x]",
+    "(E.X [:a x] x)",
+    "(E.Y [] 0)",
 ];
 
 fn soup(r: &mut Rng) -> String {
@@ -152,9 +161,11 @@ fn the_front_end_never_panics_on_token_soup() {
 fn the_front_end_never_panics_on_well_formed_defns() {
     let mut r = Rng(0xdead_beef_cafe_f00d);
     for _ in 0..20000 {
-        let decl = match r.below(3) {
+        let decl = match r.below(5) {
             0 => format!("(record R [{}])", soup(&mut r)),
             1 => "(record R [a : i64])".into(),
+            2 => format!("(enum E (X [{}]) {})", soup(&mut r), soup(&mut r)),
+            3 => "(enum E (X [a : i64]) (Y []))".into(),
             _ => String::new(),
         };
         let src = format!("{} (defn {} [{}] -> {} {})", decl, r.pick(&["f", "main"]), soup(&mut r), r.pick(SOUP), soup(&mut r));

@@ -51,11 +51,13 @@ enum T {
     /// The record `P` of `HELPERS`.
     Rec,
     Recs,
+    /// The enum `K` of `HELPERS`.
+    Enum,
 }
 
 impl T {
     const ELEMS: [T; 5] = [T::Int, T::Bool, T::Str, T::Ints, T::Rec];
-    const ALL: [T; 9] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs, T::Rows, T::Rec, T::Recs];
+    const ALL: [T; 10] = [T::Int, T::Bool, T::Str, T::Ints, T::Bools, T::Strs, T::Rows, T::Rec, T::Recs, T::Enum];
 
     fn src(self) -> &'static str {
         match self {
@@ -68,6 +70,7 @@ impl T {
             T::Rows => "(Vec (Vec i64))",
             T::Rec => "P",
             T::Recs => "(Vec P)",
+            T::Enum => "K",
         }
     }
     /// The type of a vector of these, for an element type in `ELEMS`.
@@ -78,7 +81,7 @@ impl T {
             T::Str => T::Strs,
             T::Ints => T::Rows,
             T::Rec => T::Recs,
-            T::Bools | T::Strs | T::Rows | T::Recs => panic!("no vector of {:?} here", self),
+            T::Bools | T::Strs | T::Rows | T::Recs | T::Enum => panic!("no vector of {:?} here", self),
         }
     }
     /// The element type of a vector.
@@ -97,6 +100,7 @@ impl T {
             T::Rows => "[[0]]",
             T::Rec => "(P :n 0 :m 0 :v [] :s \"\" :q (Q :b true :v []))",
             T::Recs => "[(P :n 0 :m 0 :v [] :s \"\" :q (Q :b true :v []))]",
+            T::Enum => "(K.Nil)",
         }
     }
 }
@@ -109,9 +113,12 @@ const STRS: &[&str] = &["", "a", "b", "\\u{61}", "\"", "\"\"", "\\", "\n", "é",
 const NAMES: &[&str] = &["x", "y", "v", "xs", "n"];
 
 /// Their contracts give facts about fresh constants, as any call does.
-/// `P` has two fields of one type, so that a wrong selector has a type too.
+/// `P` and `K.Num` have two fields of one type, so that a wrong selector has
+/// a type too. `K` has three constructors, so that a wrong one has a
+/// neighbor on both sides.
 const HELPERS: &str = "(record P [n : i64 m : i64 v : (Vec i64) s : Str q : Q])
 (record Q [b : Bool v : (Vec i64)])
+(enum K (Num [n : i64 m : i64]) (Txt [s : Str v : (Vec i64)]) (Nil []))
 (defn same-recs [v : (Vec P)] -> (Vec P) (:ensures (= result v)) v)
 (defn same [v : (Vec i64)] -> (Vec i64) (:ensures (= result v)) v)
 (defn size [v : (Vec i64)] -> i64 (:ensures (= result (len v))) (len v))
@@ -131,6 +138,7 @@ impl Gen {
             T::Bool => self.r.one_in(2).to_string(),
             T::Str => quote_str(self.r.pick(STRS)),
             T::Rec => self.rec(|g, t| g.lit(t)),
+            T::Enum => self.enum_value(|g, t| g.lit(t)),
             _ => {
                 let elem = t.elem().expect("only vectors are left");
                 let items: Vec<String> = (0..self.r.below(4)).map(|_| self.lit(elem)).collect();
@@ -143,6 +151,48 @@ impl Gen {
     fn rec(&mut self, mut of: impl FnMut(&mut Self, T) -> String) -> String {
         let (n, m, v, s) = (of(self, T::Int), of(self, T::Int), of(self, T::Ints), of(self, T::Str));
         format!("(P :n {} :m {} :v {} :s {} :q (Q :b {} :v {}))", n, m, v, s, of(self, T::Bool), of(self, T::Ints))
+    }
+
+    /// A `K` with fields from `of`.
+    fn enum_value(&mut self, mut of: impl FnMut(&mut Self, T) -> String) -> String {
+        match self.r.below(3) {
+            0 => format!("(K.Num :n {} :m {})", of(self, T::Int), of(self, T::Int)),
+            1 => format!("(K.Txt :s {} :v {})", of(self, T::Str), of(self, T::Ints)),
+            _ => "(K.Nil)".into(),
+        }
+    }
+
+    /// `(match E ARM ...)` of type `t`, on a `K` or a `P`.
+    fn match_on(&mut self, t: T, d: u32) -> String {
+        if self.r.one_in(4) {
+            let of = self.expr(T::Rec, d);
+            let arm = self.arm("P", &[("n", T::Int), ("m", T::Int), ("v", T::Ints), ("s", T::Str)], t, d);
+            return format!("(match {} {})", of, arm);
+        }
+        let of = self.expr(T::Enum, d);
+        let arms = [
+            self.arm("K.Num", &[("n", T::Int), ("m", T::Int)], t, d),
+            self.arm("K.Txt", &[("s", T::Str), ("v", T::Ints)], t, d),
+            self.arm("K.Nil", &[], t, d),
+        ];
+        format!("(match {} {})", of, arms.join(" "))
+    }
+
+    /// An arm that names some of `fields`, each with a name of its own.
+    fn arm(&mut self, ctor: &str, fields: &[(&str, T)], t: T, d: u32) -> String {
+        let mut binds: Vec<(&str, &'static str, T)> = Vec::new();
+        for &(field, ty) in fields {
+            let name = self.r.pick(NAMES);
+            if self.r.one_in(2) && binds.iter().all(|(_, n, _)| *n != name) {
+                binds.push((field, name, ty));
+            }
+        }
+        let depth = self.scope.len();
+        self.scope.extend(binds.iter().map(|(_, n, ty)| (*n, *ty)));
+        let body = self.expr(t, d);
+        self.scope.truncate(depth);
+        let pattern: Vec<String> = binds.iter().map(|(f, n, _)| format!(":{} {}", f, n)).collect();
+        format!("({} [{}] {})", ctor, pattern.join(" "), body)
     }
 
     /// `(P.with P FIELD VALUE ...)`
@@ -231,7 +281,10 @@ impl Gen {
                 format!("(let [{} {}] {})", name, v, body)
             }
             2 if self.r.one_in(2) && t.elem() != Some(T::Rec) => self.field(t, d).unwrap_or_else(|| self.leaf(t)),
+            3 if self.r.one_in(2) => self.match_on(t, d),
             _ => match t {
+                T::Enum if self.r.one_in(4) => self.leaf(t),
+                T::Enum => self.enum_value(|g, t| g.expr(t, d.min(1))),
                 T::Ints if self.r.one_in(5) => self.get(t, d),
                 T::Rec if self.r.one_in(4) => self.get(t, d),
                 T::Rec if self.r.one_in(2) => self.with_fields(d),
@@ -385,8 +438,17 @@ fn on_all_cores<I: Send, O: Send>(items: Vec<I>, f: impl Fn(I) -> O + Sync) -> V
     out.into_iter().map(|r| r.expect("a worker took every item")).collect()
 }
 
-const PARAMS: [(&str, T); 8] =
-    [("n", T::Int), ("s", T::Str), ("xs", T::Ints), ("bs", T::Bools), ("ss", T::Strs), ("rows", T::Rows), ("p", T::Rec), ("ps", T::Recs)];
+const PARAMS: [(&str, T); 9] = [
+    ("n", T::Int),
+    ("s", T::Str),
+    ("xs", T::Ints),
+    ("bs", T::Bools),
+    ("ss", T::Strs),
+    ("rows", T::Rows),
+    ("p", T::Rec),
+    ("ps", T::Recs),
+    ("k", T::Enum),
+];
 
 struct Case {
     ret: T,
@@ -452,6 +514,8 @@ fn change(v: &mut Sexp, n: u64) {
         Sexp::Str(s) => s.push('a'),
         Sexp::Vector(row) if row.is_empty() => row.push(Sexp::Int(0)),
         Sexp::Vector(row) => drop(row.pop()),
+        // A constructor with no fields becomes another.
+        Sexp::List(record) if record.len() == 1 => *v = parse_all_spanned("(K.Num :n 0 :m 0)").unwrap().0.remove(0),
         // `(P :n 1 ...)`: the name, then a keyword and a value for each field.
         Sexp::List(record) => {
             let fields = (record.len() as u64 - 1) / 2;

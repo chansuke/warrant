@@ -4,7 +4,7 @@
 //! instantiated with fresh variables at every use.
 //! Effects are not part of these types; `effects` checks them separately.
 
-use crate::ast::{Expr, ExprId, ExprKind, FnDecl, Module, Record, Type};
+use crate::ast::{Expr, ExprId, ExprKind, FnDecl, Module, Type, TypeDef};
 use crate::builtin::Builtin;
 use crate::diag::{Diag, ErrorKind};
 use crate::sexp::Pos;
@@ -17,7 +17,7 @@ pub enum Ty {
     Str,
     Vec(Box<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
-    Record(Arc<Record>),
+    Data(Arc<TypeDef>),
     Var(u32),
 }
 
@@ -29,7 +29,7 @@ impl Ty {
             Type::Str => Ty::Str,
             Type::Vec(t) => Ty::Vec(Box::new(Ty::from_type(t))),
             Type::Fn(ps, r, _) => Ty::Fn(ps.iter().map(Ty::from_type).collect(), Box::new(Ty::from_type(r))),
-            Type::Record(r) => Ty::Record(r.clone()),
+            Type::Data(r) => Ty::Data(r.clone()),
         }
     }
 
@@ -43,7 +43,7 @@ impl Ty {
                 let ps: Vec<String> = ps.iter().map(Ty::to_sexp).collect();
                 format!("(Fn [{}] {})", ps.join(" "), r.to_sexp())
             }
-            Ty::Record(r) => r.name.clone(),
+            Ty::Data(r) => r.name.clone(),
             Ty::Var(n) => format!("?t{}", n),
         }
     }
@@ -414,29 +414,50 @@ impl Infer<'_> {
                 Ty::Bool
             }
             ExprKind::Call(f, args) => self.infer_call(e, f, args, env)?,
-            ExprKind::Make(r, values) => {
+            ExprKind::Make(t, c, values) => {
                 for (i, v) in values.iter().enumerate() {
-                    self.field(r, i, v, env)?;
+                    self.field(t, *c, i, v, env)?;
                 }
-                Ty::Record(r.clone())
+                Ty::Data(t.clone())
             }
             ExprKind::With(r, base, new) => {
                 let t = self.infer(base, env)?;
-                self.expect(&Ty::Record(r.clone()), &t, base.at, &format!("the value {}.with copies", r.name))?;
+                self.expect(&Ty::Data(r.clone()), &t, base.at, &format!("the value {}.with copies", r.name))?;
                 for (i, v) in new {
-                    self.field(r, *i, v, env)?;
+                    self.field(r, 0, *i, v, env)?;
                 }
                 t
             }
-            ExprKind::Getter(r, i) => Ty::Fn(vec![Ty::Record(r.clone())], Box::new(Ty::from_type(&r.fields[*i].1))),
+            ExprKind::Getter(r, i) => Ty::Fn(vec![Ty::Data(r.clone())], Box::new(Ty::from_type(&r.fields()[*i].1))),
+            ExprKind::Match(of, t, arms) => {
+                let got = self.infer(of, env)?;
+                self.expect(&Ty::Data(t.clone()), &got, of.at, &format!("the value a match on {} takes apart", t.name))?;
+                let mut out: Option<Ty> = None;
+                for (c, arm) in arms.iter().enumerate() {
+                    let depth = env.len();
+                    env.extend(arm.binds.iter().map(|(i, n)| (n.clone(), Ty::from_type(&t.ctors[c].fields[*i].1))));
+                    let r = self.infer(&arm.body, env);
+                    env.truncate(depth);
+                    let r = r?;
+                    match &out {
+                        None => out = Some(r),
+                        Some(first) => self.unify(first, &r).map_err(|()| {
+                            let (a, b) = (self.resolve(first).to_sexp(), self.resolve(&r).to_sexp());
+                            let msg = format!("match arms differ: the arm for {} is {}, the first is {}", t.ctor_name(c), b, a);
+                            Diag::new(ErrorKind::Type, arm.body.at, msg)
+                        })?,
+                    }
+                }
+                out.expect("a match has an arm for each constructor, and a type has one")
+            }
         })
     }
 
-    /// Checks the value `v` given for field `i`.
-    fn field(&mut self, r: &Record, i: usize, v: &Expr, env: &mut Env) -> Result<(), Diag> {
-        let t = self.infer(v, env)?;
-        let (name, want) = &r.fields[i];
-        self.expect(&Ty::from_type(want), &t, v.at, &format!("field `{}` of {}", name, r.name))
+    /// Checks the value `v` given for field `i` of constructor `c`.
+    fn field(&mut self, t: &TypeDef, c: usize, i: usize, v: &Expr, env: &mut Env) -> Result<(), Diag> {
+        let got = self.infer(v, env)?;
+        let (name, want) = &t.ctors[c].fields[i];
+        self.expect(&Ty::from_type(want), &got, v.at, &format!("field `{}` of {}", name, t.ctor_name(c)))
     }
 
     fn infer_call(&mut self, call: &Expr, f: &Expr, args: &[Expr], env: &mut Env) -> Result<Ty, Diag> {
@@ -586,6 +607,40 @@ mod tests {
         let (k, _, _, msg) = first_err("(defn f [] -> i64 (len []))");
         assert_eq!(k, "type");
         assert!(msg.contains("cannot infer"), "{}", msg);
+    }
+
+    #[test]
+    fn enums_and_matches_are_typed() {
+        let of = |body: &str, ret: &str| {
+            format!(
+                "(enum A (X [n : i64 s : Str]) (Y []))\n(enum B (X [n : i64 s : Str]))\n(record P [a : A])\n(defn f [a : A b : B p : P as : (Vec A)] -> {}\n  {})",
+                ret, body
+            )
+        };
+        for (body, ret) in [
+            ("(match a (A.X [:n n] n) (A.Y [] 0))", "i64"),
+            ("(match a (A.X [:s s] (A.X :n (len [s]) :s s)) (A.Y [] a))", "A"),
+            ("(match (P.a p) (A.X [:n x] (= x 0)) (A.Y [] (= a (A.Y))))", "Bool"),
+            ("(map (fn [x] (match x (A.X [] 1) (A.Y [] 2))) as)", "(Vec i64)"),
+            ("(match a (A.X [:n a] (+ a 1)) (A.Y [] 0))", "i64"),
+            ("(match p (P [:a x] x))", "A"),
+            ("(let [v (match a (A.X [] []) (A.Y [] [1]))] v)", "(Vec i64)"),
+        ] {
+            assert!(check_src(&of(body, ret)).is_ok(), "{}: {:?}", body, check_src(&of(body, ret)).err());
+        }
+        for (body, ret, want) in [
+            ("(match b (A.X [] 0) (A.Y [] 0))", "i64", "the value a match on A takes apart: expected A, got B"),
+            ("(match 1 (A.X [] 0) (A.Y [] 0))", "i64", "expected A, got i64"),
+            ("(match a (A.X [:n n] n) (A.Y [] true))", "i64", "match arms differ: the arm for A.Y is Bool, the first is i64"),
+            ("(match a (A.X [:s n] (+ n 1)) (A.Y [] 0))", "i64", "expected i64, got Str"),
+            ("(A.X :n \"\" :s \"\")", "A", "field `n` of A.X: expected i64, got Str"),
+            ("(B.X :n 1 :s \"\")", "A", "expected A, got B"),
+            ("(= a b)", "Bool", "expected A, got B"),
+        ] {
+            let (k, l, _, msg) = first_err(&of(body, ret));
+            assert_eq!((k, l), ("type", 5), "{}: {}", body, msg);
+            assert!(msg.contains(want), "{}: {}", body, msg);
+        }
     }
 
     #[test]

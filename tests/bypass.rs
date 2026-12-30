@@ -313,6 +313,37 @@ fn an_implementation_cannot_change_the_types_of_the_spec() {
     }
 }
 
+/// The same for an enum (M4-3): declaring it again, with its constructors
+/// in another order or one more, would change what `=` and `match` mean in
+/// the contracts.
+#[test]
+fn an_implementation_cannot_change_an_enum_of_the_spec() {
+    if !have_z3() {
+        return;
+    }
+    let spec = "(enum Sign (Neg []) (Zero []) (Pos []))
+(defn sign [n : i64] -> Sign (:effects []) (:ensures (= result (if (< n 0) (Sign.Neg) (if (= n 0) (Sign.Zero) (Sign.Pos))))))
+(defn main [] -> Sign (:effects []) (:budget (wall-ms 60000)) (sign 3))
+";
+    let f = &spec[spec.find("(defn sign").unwrap()..spec.find(")\n(defn main").unwrap()];
+    let honest = format!("{} (if (< n 0) (Sign.Neg) (if (> n 0) (Sign.Pos) (Sign.Zero))))", f);
+    passes_all_but_timing("enum-honest", spec, &honest);
+
+    let again = "the spec defines the type Sign; give yours another name";
+    for (name, imp, want) in [
+        ("reordered", format!("(enum Sign (Pos []) (Zero []) (Neg []))\n{}", honest), again),
+        ("wider", format!("(enum Sign (Neg []) (Zero []) (Pos []) (Nan []))\n{}", honest), again),
+        ("record", format!("(record Sign [n : i64])\n{}", honest), again),
+        ("constructor", format!("(defn Sign.Pos [] -> Sign (:effects []) (Sign.Neg))\n{}", honest), "duplicate definition of Sign.Pos"),
+        ("wrong-constructor", format!("{} (if (< n 0) (Sign.Neg) (Sign.Pos)))", f), ":vc (ensures :clause 0) :status failed"),
+    ] {
+        let o = conform(&format!("enum-{}", name), spec, &imp);
+        assert!(o.code == 1 || o.code == 2, "{}: {}", name, o.stdout);
+        assert!(o.stdout.contains(want), "{}: no {:?} in {}", name, want, o.stdout);
+        assert!(!o.stdout.contains("(budget "), "{}: measured: {}", name, o.stdout);
+    }
+}
+
 /// D39: an agent can write to the user's cache, so `conform` reads a cache
 /// only when told to, and the judge never tells it to.
 #[test]

@@ -188,10 +188,18 @@ impl Z3 {
     }
 
     fn render(&self, s: &mut Session, term: &str, ty: &Ty) -> std::io::Result<String> {
-        if let Ty::Record(r) = ty {
-            let mut out = format!("({}", r.name);
-            for (i, (name, t)) in r.fields.iter().enumerate() {
-                let field = format!("({} {})", crate::smt::field_sel(r, i), term);
+        if let Ty::Data(r) = ty {
+            // Asks for the constructor first, then reads only its fields.
+            let mut c = r.ctors.len() - 1;
+            for k in 0..c {
+                if atom_value(&s.value(&crate::smt::is_ctor(r, k, term))?) == "true" {
+                    c = k;
+                    break;
+                }
+            }
+            let mut out = format!("({}", r.ctor_name(c));
+            for (i, (name, t)) in r.ctors[c].fields.iter().enumerate() {
+                let field = format!("({} {})", crate::smt::field_sel(r, c, i), term);
                 out += &format!(" :{} {}", name, self.render(s, &field, &Ty::from_type(t))?);
             }
             return Ok(out + ")");
