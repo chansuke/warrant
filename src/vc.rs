@@ -6,7 +6,8 @@
 //! assumes its `:ensures`, recursive calls included, so results are partial
 //! correctness. `:decreases` adds VCs that recursion ends (D36), which
 //! `verify::termination` puts together. `perm?` compares occurrence counts
-//! (`cnt-VI`), defined for each vector operation the first time a `perm?`
+//! (`cnt-VI`, one function for each vector sort), defined for each vector
+//! operation the first time a `perm?`
 //! needs it. A construct with no encoding (vectors of functions) becomes a fresh
 //! unconstrained constant; assuming something about it constrains nothing
 //! else, so it is sound.
@@ -19,8 +20,8 @@ use crate::ast::{Arm, CallGraph, Clause, Expr, ExprId, ExprKind, FnDecl, FnIdx, 
 use crate::builtin::Builtin;
 use crate::sexp::Pos;
 use crate::smt::{
-    default_array, eq_fn, field_sel, int_lit, is_ctor, make_record, quote_sym, record_decl, record_sort, sort, str_lit, vec_decl, vec_sort,
-    COUNTS, I64_MIN, MAX_LEN, PRELUDE,
+    counts_decl, default_array, eq_fn, field_sel, int_lit, is_ctor, make_record, quote_sym, record_decl, record_sort, sort, str_lit,
+    vec_decl, vec_sort, I64_MIN, MAX_LEN, PRELUDE,
 };
 use crate::types::{Ty, TypeInfo};
 
@@ -281,6 +282,7 @@ impl<'a> Exec<'a> {
             counted: HashMap::new(),
             defs: Vec::new(),
             perms: Vec::new(),
+            counted_sorts: Vec::new(),
             approx: 0,
             all_defs: false,
             recursion: Vec::new(),
@@ -435,6 +437,9 @@ struct Exec<'a> {
     /// be: `(rest [])` has length -1 in a branch that never runs.
     defs: Vec<String>,
     perms: Vec<String>,
+    /// The vector sorts whose counts some `perm?` uses, each with the sort
+    /// of its elements, in the order they were first needed.
+    counted_sorts: Vec<(String, String)>,
     /// How many values were over-approximated (a fresh constant standing for
     /// something the encoding does not compute). A `vacuous` VC trusts a
     /// model only when this stays 0.
@@ -506,7 +511,9 @@ impl<'a> Exec<'a> {
         // from finding the model a `vacuous` VC needs.
         let counts = self.perms.iter().any(|p| self.all_defs || goal.contains(p.as_str()));
         if counts {
-            s += COUNTS;
+            for (vs, es) in &self.counted_sorts {
+                s += &counts_decl(vs, es);
+            }
         }
         for d in &self.decls {
             if counts || !d.starts_with("(declare-const |counted ") {
@@ -696,10 +703,10 @@ impl<'a> Exec<'a> {
         V::T(name)
     }
 
-    /// A constant standing for the i64 vector `term` in `cnt-VI`, with its
-    /// length and occurrence counts defined from how it was built. A
-    /// constant names itself.
-    fn counts_of(&mut self, term: &str) -> String {
+    /// A constant standing for the vector `term` of sort `s` in `cnt-S`,
+    /// with its length and occurrence counts defined from how it was built.
+    /// `e` is the sort of its elements. A constant names itself.
+    fn counts_of(&mut self, term: &str, s: &str, e: &str) -> String {
         if let Some(n) = self.counted.get(term) {
             return n.clone();
         }
@@ -707,10 +714,10 @@ impl<'a> Exec<'a> {
             return term.to_string();
         }
         let n = self.fresh_sym("counted");
-        self.decls.push(format!("(declare-const {} VI)", n));
+        self.decls.push(format!("(declare-const {} {})", n, s));
         // Only the length: equating `n` with a term built from lambdas makes
         // Z3 give up (unknown) on goals it otherwise proves.
-        self.defs.push(format!("(= (len-VI {}) (len-VI {}))", n, term));
+        self.defs.push(format!("(= (len-{s} {}) (len-{s} {}))", n, term, s = s));
         self.counted.insert(term.to_string(), n.clone());
         let x = self.binder();
         let t = "true".to_string();
@@ -721,60 +728,75 @@ impl<'a> Exec<'a> {
                 return n;
             }
             Some(VecOp::Concat(a, b)) => {
-                let (a, b) = (self.counts_of(&a), self.counts_of(&b));
-                let g = format!("(and (<= 0 (len-VI {})) (<= 0 (len-VI {})))", a, b);
-                (g, format!("(+ (cnt-VI {a} {x}) (cnt-VI {b} {x}))", a = a, b = b, x = x))
+                let (a, b) = (self.counts_of(&a, s, e), self.counts_of(&b, s, e));
+                let g = format!("(and (<= 0 (len-{s} {})) (<= 0 (len-{s} {})))", a, b, s = s);
+                (g, format!("(+ (cnt-{s} {a} {x}) (cnt-{s} {b} {x}))", a = a, b = b, x = x, s = s))
             }
             Some(VecOp::Cons(h, v)) => {
-                let c = self.counts_of(&v);
-                (format!("(<= 0 (len-VI {}))", c), format!("(+ (cnt-VI {} {x}) (ite (= {x} {}) 1 0))", c, h, x = x))
+                let c = self.counts_of(&v, s, e);
+                (format!("(<= 0 (len-{s} {}))", c, s = s), format!("(+ (cnt-{s} {} {x}) (ite (= {x} {}) 1 0))", c, h, x = x, s = s))
             }
             Some(VecOp::Rest(v)) => {
-                let c = self.counts_of(&v);
+                let c = self.counts_of(&v, s, e);
                 (
-                    format!("(> (len-VI {}) 0)", c),
-                    format!("(- (cnt-VI {c} {x}) (ite (= {x} (select (arr-VI {v}) 0)) 1 0))", c = c, v = v, x = x),
+                    format!("(> (len-{s} {}) 0)", c, s = s),
+                    format!("(- (cnt-{s} {c} {x}) (ite (= {x} (select (arr-{s} {v}) 0)) 1 0))", c = c, v = v, x = x, s = s),
                 )
             }
             Some(VecOp::Slice(v, lo, hi)) => {
-                let c = self.counts_of(&v);
-                let g = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (len-VI {c})))", lo = lo, hi = hi, c = c);
-                (g, format!("(rcnt-VI {} {} {} {})", c, lo, hi, x))
+                let c = self.counts_of(&v, s, e);
+                let g = format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (len-{s} {c})))", lo = lo, hi = hi, c = c, s = s);
+                (g, format!("(rcnt-{} {} {} {} {})", s, c, lo, hi, x))
             }
             Some(VecOp::Lit(items)) => {
                 let ones: Vec<String> = items.iter().map(|i| format!("(ite (= {} {}) 1 0)", x, i)).collect();
                 (t, format!("(+ 0 {})", ones.join(" ")))
             }
             Some(VecOp::Ite(c, a, b)) => {
-                (t, format!("(ite {} (cnt-VI {} {x}) (cnt-VI {} {x}))", c, self.counts_of(&a), self.counts_of(&b), x = x))
+                let (a, b) = (self.counts_of(&a, s, e), self.counts_of(&b, s, e));
+                (t, format!("(ite {} (cnt-{s} {} {x}) (cnt-{s} {} {x}))", c, a, b, x = x, s = s))
             }
         };
         self.defs.push(format!(
-            "(forall (({x} Int)) (! (=> {g} (= (cnt-VI {n} {x}) {b})) :pattern ((cnt-VI {n} {x}))))",
+            "(forall (({x} {e})) (! (=> {g} (= (cnt-{s} {n} {x}) {b})) :pattern ((cnt-{s} {n} {x}))))",
             x = x,
+            e = e,
             g = guard,
             n = n,
-            b = body
+            b = body,
+            s = s
         ));
         n
     }
 
-    /// A Bool constant defined as `(perm? a b)`. Facts mention only the
-    /// constant, so a goal that does not can leave the counts out.
-    fn is_perm(&mut self, a: &str, b: &str) -> String {
-        let (a, b) = (self.counts_of(a), self.counts_of(b));
+    /// A Bool constant defined as `(perm? a b)` for vectors of type `vt`.
+    /// Facts mention only the constant, so a goal that does not can leave
+    /// the counts out. An element type the counts cannot compare with SMT
+    /// `=` has no encoding; the type checker rejects it (M4-4).
+    fn is_perm(&mut self, a: &str, b: &str, vt: &Ty) -> Option<String> {
+        let Ty::Vec(elem) = vt else { return None };
+        if !elem.is_countable() {
+            return None;
+        }
+        let (s, e) = (self.vs(vt)?, self.sort(elem)?);
+        if !self.counted_sorts.iter().any(|(cs, _)| *cs == s) {
+            self.counted_sorts.push((s.clone(), e.clone()));
+        }
+        let (a, b) = (self.counts_of(a, &s, &e), self.counts_of(b, &s, &e));
         let x = self.binder();
         let p = self.fresh_sym("perm?");
         self.decls.push(format!("(declare-const {} Bool)", p));
         self.defs.push(format!(
-            "(= {p} (forall (({x} Int)) (! (= (cnt-VI {a} {x}) (cnt-VI {b} {x})) :pattern ((cnt-VI {a} {x})) :pattern ((cnt-VI {b} {x})))))",
+            "(= {p} (forall (({x} {e})) (! (= (cnt-{s} {a} {x}) (cnt-{s} {b} {x})) :pattern ((cnt-{s} {a} {x})) :pattern ((cnt-{s} {b} {x})))))",
             p = p,
             x = x,
+            e = e,
             a = a,
-            b = b
+            b = b,
+            s = s
         ));
         self.perms.push(p.clone());
-        p
+        Some(p)
     }
 
     /// Runs `f` assuming `cond`. Facts `f` learns stay known afterwards,
@@ -1128,6 +1150,12 @@ impl<'a> Exec<'a> {
             };
             ts.push(x);
         }
+        if b == B::IsPerm {
+            return match self.is_perm(&ts[0], &ts[1], &tys[0]) {
+                Some(p) => V::T(p),
+                None => self.fresh_val(ret, b.name()),
+            };
+        }
         let first = tys.first().and_then(|t| self.vs(t));
         let sfx = || first.as_deref().expect("type checker proved a vector of an encodable element");
         let t = |i: usize| ts[i].as_str();
@@ -1223,8 +1251,7 @@ impl<'a> Exec<'a> {
                 let k = self.binder();
                 format!("(mk-VI (lambda (({k} Int)) {k}) {n})", k = k, n = t(0))
             }
-            B::IsPerm => self.is_perm(t(0), t(1)),
-            B::Map | B::Filter | B::Fold | B::All | B::Vec | B::Print => unreachable!("handled above"),
+            B::Map | B::Filter | B::Fold | B::All | B::Vec | B::Print | B::IsPerm => unreachable!("handled above"),
         };
         let op = match b {
             B::Concat => Some(VecOp::Concat(ts[0].clone(), ts[1].clone())),
@@ -1796,6 +1823,52 @@ mod tests {
             let ens: Vec<&String> = v.iter().filter(|x| x.1 == "ensures :clause 0").map(|x| &x.2).collect();
             assert!(ens.len() == 1 && ens[0].starts_with(want), "{} -> {:?}", body, v);
         }
+    }
+
+    /// `perm?` counts values of any type without vectors (M4-4), each type
+    /// with counts of its own.
+    #[test]
+    fn perm_counts_every_type_without_vectors() {
+        let decls = "(record O [k : i64 q : i64]) (enum E (A [o : O]) (B [s : Str]) (C []))\n";
+        for (ty, x) in [("i64", "1"), ("Bool", "true"), ("Str", "\"a\""), ("O", "(O :k 1 :q 2)"), ("E", "(E.A :o (O :k 1 :q 2))")] {
+            let v = format!("(Vec {})", ty);
+            for body in ["(concat (rest xs) [(get xs 0)])", "(let [h (/ (len xs) 2)] (concat (slice xs h (len xs)) (slice xs 0 h)))"] {
+                let src = format!(
+                    "{d}(defn f [xs : {v}] -> {v} (:requires (> (len xs) 0)) (:ensures (perm? result xs) (perm? (cons {x} result) (cons {x} xs))) {b})",
+                    d = decls,
+                    v = v,
+                    x = x,
+                    b = body
+                );
+                assert_all(&src, "proved");
+            }
+            for (body, want) in [("(cons (get xs 0) xs)", "failed (xs ["), ("(rest xs)", "failed (xs [")] {
+                let src =
+                    format!("{}(defn f [xs : {v}] -> {v} (:requires (> (len xs) 0)) (:ensures (perm? result xs)) {})", decls, body, v = v);
+                let Some(v) = verdicts(&src) else { return };
+                let ens: Vec<&String> = v.iter().filter(|x| x.1 == "ensures :clause 0").map(|x| &x.2).collect();
+                assert!(ens.len() == 1 && ens[0].starts_with(want), "{} -> {:?}", src, v);
+            }
+        }
+        // A field the key does not cover still counts: the same keys with
+        // another quantity are not a permutation. Z3 finds no model here
+        // (unknown); counts that compared only keys would prove it.
+        let src = format!(
+            "{}(defn f [xs : (Vec O)] -> (Vec O) (:requires (> (len xs) 0) (> (O.q (get xs 0)) 0)) (:ensures (perm? result xs))
+               (cons (O :k (O.k (get xs 0)) :q 0) (rest xs)))",
+            decls
+        );
+        let Some(v) = verdicts(&src) else { return };
+        assert!(v.iter().any(|x| x.1 == "ensures :clause 0" && !x.2.starts_with("proved")), "{:?}", v);
+        // Two element types in one function, each with counts of its own.
+        assert_all(
+            &format!(
+                "{}(defn f [xs : (Vec O) ks : (Vec i64)] -> Bool (:ensures result)
+                   (and (perm? (concat xs xs) (concat xs xs)) (perm? (rest (cons 0 ks)) ks)))",
+                decls
+            ),
+            "proved",
+        );
     }
 
     #[test]

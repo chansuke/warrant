@@ -249,6 +249,75 @@ fn the_commands_take_records() {
     assert!(o.code == 0 && o.stdout.starts_with("(reject :status rejected :fn add :clause (ensures 0)"), "{}", o.stdout);
 }
 
+/// `perm?` on values without vectors (M4-4): every field counts, and so does
+/// the constructor.
+#[test]
+fn perm_compares_records_and_enums_at_run_time() {
+    let r = |x: i64| format!("(R :k {} :q {})", x % 2, x);
+    for (a, b, want) in [
+        (format!("[{} {} {}]", r(1), r(2), r(3)), format!("[{} {} {}]", r(3), r(1), r(2)), "true"),
+        // The same keys, another quantity.
+        (format!("[{} {}]", r(1), r(2)), format!("[{} {}]", r(3), r(2)), "false"),
+        (format!("[{} {}]", r(1), r(1)), format!("[{}]", r(1)), "false"),
+        ("[(F.A :x 1) (F.B) (F.A :x 2)]".into(), "[(F.A :x 2) (F.A :x 1) (F.B)]".into(), "true"),
+        ("[(F.A :x 1) (F.B)]".into(), "[(F.A :x 1) (F.A :x 1)]".into(), "false"),
+        ("[\"b\" \"a\" \"a\"]".into(), "[\"a\" \"b\" \"a\"]".into(), "true"),
+        ("[\"b\" \"a\"]".into(), "[\"a\" \"a\"]".into(), "false"),
+        ("[true false true]".into(), "[true true false]".into(), "true"),
+    ] {
+        let src = format!("(record R [k : i64 q : i64]) (enum F (A [x : i64]) (B []))\n(defn main [] -> Bool (perm? {} {}))", a, b);
+        assert_eq!(run_balance(&src).as_deref(), Ok(want), "{}", src);
+    }
+    // Without type checking, a vector in an element is an error, not a wrong
+    // answer.
+    let got = run("(defn main [] -> Bool (perm? [(P :x 1 :tags [1])] [(P :x 1 :tags [2])]))");
+    assert_eq!(got, Err("type (perm? ...) counts elements without vectors or functions, got record".into()));
+}
+
+/// The example of M4-4 in M4_DESIGN §8: merge sort of records by a key is
+/// proved, with `perm?` on the records themselves.
+#[test]
+fn sorting_records_by_a_key_is_proved() {
+    if warrant::solver::Z3::find_for_test(2000).is_none() {
+        return;
+    }
+    let src = "(record Order [key : i64 qty : i64])
+(defn merge [a : (Vec Order) b : (Vec Order)] -> (Vec Order) (:effects [])
+  (:requires (sorted? (map Order.key a)) (sorted? (map Order.key b)))
+  (:ensures (sorted? (map Order.key result)) (perm? result (concat a b))
+    (= (len result) (+ (len a) (len b)))
+    (or (empty? result)
+        (and (not (empty? a)) (= (get result 0) (get a 0)))
+        (and (not (empty? b)) (= (get result 0) (get b 0)))))
+  (if (empty? a) b
+    (if (empty? b) a
+      (if (<= (Order.key (get a 0)) (Order.key (get b 0)))
+        (cons (get a 0) (merge (rest a) b))
+        (cons (get b 0) (merge a (rest b)))))))
+(defn osort [xs : (Vec Order)] -> (Vec Order) (:effects [])
+  (:ensures (sorted? (map Order.key result)) (perm? result xs) (= (len result) (len xs)))
+  (let [n (len xs)]
+    (if (<= n 1) xs
+      (let [h (/ n 2)] (merge (osort (slice xs 0 h)) (osort (slice xs h n)))))))
+(defn main [] -> (Vec Order) (:effects [])
+  (osort [(Order :key 3 :qty 1) (Order :key 1 :qty 2) (Order :key 2 :qty 3) (Order :key 1 :qty 4)]))
+";
+    let path = source("osort.wrt", src);
+    let o = warrant(&["check", &path, "--no-cache"]);
+    assert!(o.code == 0 && o.stdout.contains(":failed 0 :unknown 0 :unsupported 0"), "{}", o.stdout);
+    for f in ["merge", "osort"] {
+        assert!(o.stdout.contains(&format!("({} :effects [] :inferred [] :requires", f)), "{}", o.stdout);
+    }
+    assert!(!o.stdout.contains("runtime-checked"), "{}", o.stdout);
+    let o = warrant(&["run", &path]);
+    assert_eq!(o.stdout.trim(), "(result [(Order :key 1 :qty 2) (Order :key 1 :qty 4) (Order :key 2 :qty 3) (Order :key 3 :qty 1)])");
+    // Dropping the head of `b` keeps the keys sorted, but not the records.
+    let wrong = src.replace("(cons (get b 0) (merge a (rest b)))", "(merge a (rest b))");
+    let o = warrant(&["check", &source("osort-wrong.wrt", &wrong), "--no-cache"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stdout.contains("(vc :fn merge :kind ensures :clause 1"), "{}", o.stdout);
+}
+
 const BALANCE: &str = "(enum Acct (Open [balance : i64]) (Closed []))
 (enum Cmd (Deposit [amount : i64]) (Withdraw [amount : i64]) (Close []))
 (defn ok? [s : Acct] -> Bool (:effects [])

@@ -178,48 +178,90 @@ fn vec_expr(r: &mut Rng, depth: u32) -> VecExpr {
     }
 }
 
+/// The element type of a `perm?` case (M4-4), with the declarations it needs.
+#[derive(Clone, Copy)]
+enum Elem {
+    Int,
+    Bool,
+    Str,
+    /// A record whose key takes fewer values than the whole, so that equal
+    /// keys with other fields come up.
+    Rec,
+    Enum,
+}
+
+const ELEM_DECLS: &str = "(record O [k : i64 q : i64])\n(enum E (A [o : O]) (B [s : Str]) (C []))\n";
+
+impl Elem {
+    const ALL: [Elem; 5] = [Elem::Int, Elem::Bool, Elem::Str, Elem::Rec, Elem::Enum];
+
+    fn ty(self) -> &'static str {
+        match self {
+            Elem::Int => "i64",
+            Elem::Bool => "Bool",
+            Elem::Str => "Str",
+            Elem::Rec => "O",
+            Elem::Enum => "E",
+        }
+    }
+
+    /// The value standing for `n`, which is in -3..=3. Distinct `n` give
+    /// distinct values, except for Bool.
+    fn lit(self, n: i64) -> String {
+        match self {
+            Elem::Int => n.to_string(),
+            Elem::Bool => (n > 0).to_string(),
+            Elem::Str => format!("\"s{}\"", n + 3),
+            Elem::Rec => format!("(O :k {} :q {})", n.rem_euclid(2), n),
+            Elem::Enum if n < -1 => "(E.C)".into(),
+            Elem::Enum if n < 1 => format!("(E.B :s \"{}\")", n),
+            Elem::Enum => format!("(E.A :o (O :k {} :q {}))", n % 2, n),
+        }
+    }
+}
+
 impl VecExpr {
-    fn src(&self) -> String {
+    fn src(&self, e: Elem) -> String {
         use VecExpr::*;
         match self {
             Var(v) => v.to_string(),
-            Lit(xs) => format!("[{}]", xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")),
-            Concat(a, b) => format!("(concat {} {})", a.src(), b.src()),
-            Cons(x, a) => format!("(cons {} {})", x, a.src()),
-            Rest(a) => format!("(let [v {}] (if (empty? v) v (rest v)))", a.src()),
-            FrontHalf(a) => format!("(let [v {}] (slice v 0 (/ (len v) 2)))", a.src()),
-            BackHalf(a) => format!("(let [v {}] (slice v (/ (len v) 2) (len v)))", a.src()),
-            Shorter(a, b) => format!("(let [v {} w {}] (if (< (len v) (len w)) v w))", a.src(), b.src()),
+            Lit(xs) => format!("[{}]", xs.iter().map(|x| e.lit(*x)).collect::<Vec<_>>().join(" ")),
+            Concat(a, b) => format!("(concat {} {})", a.src(e), b.src(e)),
+            Cons(x, a) => format!("(cons {} {})", e.lit(*x), a.src(e)),
+            Rest(a) => format!("(let [v {}] (if (empty? v) v (rest v)))", a.src(e)),
+            FrontHalf(a) => format!("(let [v {}] (slice v 0 (/ (len v) 2)))", a.src(e)),
+            BackHalf(a) => format!("(let [v {}] (slice v (/ (len v) 2) (len v)))", a.src(e)),
+            Shorter(a, b) => format!("(let [v {} w {}] (if (< (len v) (len w)) v w))", a.src(e), b.src(e)),
         }
     }
 
     /// The same multiset written differently: concatenations swapped, conses
     /// moved to the end, halves reassembled the other way round.
-    fn shuffled(&self) -> String {
+    fn shuffled(&self, e: Elem) -> String {
         use VecExpr::*;
         match self {
-            Concat(a, b) => format!("(concat {} {})", b.shuffled(), a.shuffled()),
-            Cons(x, a) => format!("(concat {} [{}])", a.shuffled(), x),
-            _ => self.src(),
+            Concat(a, b) => format!("(concat {} {})", b.shuffled(e), a.shuffled(e)),
+            Cons(x, a) => format!("(concat {} [{}])", a.shuffled(e), e.lit(*x)),
+            _ => self.src(e),
         }
     }
 
     /// Nearly the same multiset: the outermost `rest` or half dropped. Proving
     /// this one usually means the encoding lost an element.
-    fn unwrapped(&self) -> String {
+    fn unwrapped(&self, e: Elem) -> String {
         use VecExpr::*;
         match self {
-            Rest(a) | FrontHalf(a) | BackHalf(a) => a.shuffled(),
-            Concat(a, b) => format!("(concat {} {})", a.unwrapped(), b.shuffled()),
-            Cons(x, a) => format!("(cons {} {})", x, a.unwrapped()),
-            Shorter(a, b) => format!("(let [v {} w {}] (if (< (len v) (len w)) v w))", a.unwrapped(), b.unwrapped()),
-            _ => self.shuffled(),
+            Rest(a) | FrontHalf(a) | BackHalf(a) => a.shuffled(e),
+            Concat(a, b) => format!("(concat {} {})", a.unwrapped(e), b.shuffled(e)),
+            Cons(x, a) => format!("(cons {} {})", e.lit(*x), a.unwrapped(e)),
+            Shorter(a, b) => format!("(let [v {} w {}] (if (< (len v) (len w)) v w))", a.unwrapped(e), b.unwrapped(e)),
+            _ => self.shuffled(e),
         }
     }
 }
 
-fn vec_lit(r: &mut Rng) -> String {
-    let xs: Vec<String> = (0..r.below(6)).map(|_| r.int(4).to_string()).collect();
+fn vec_lit(r: &mut Rng, e: Elem) -> String {
+    let xs: Vec<String> = (0..r.below(6)).map(|_| e.lit(r.int(4))).collect();
     format!("[{}]", xs.join(" "))
 }
 
@@ -229,15 +271,23 @@ fn proved_permutations_hold_at_run_time() {
     let mut r = Rng(0x0bad_5eed_0f9e_4321);
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (mut proved, mut unproved) = (0, 0);
-    for _ in 0..200 {
+    let mut proved_of = [0; Elem::ALL.len()];
+    for case in 0..300 {
+        // Every element type `perm?` counts, i64 most often (M4-4).
+        let e = if case % 2 == 0 { Elem::Int } else { Elem::ALL[case / 2 % Elem::ALL.len()] };
         let body = vec_expr(&mut r, 3);
         let other = match r.below(3) {
-            0 => body.shuffled(),
-            1 => body.unwrapped(),
-            _ => vec_expr(&mut r, 3).src(),
+            0 => body.shuffled(e),
+            1 => body.unwrapped(e),
+            _ => vec_expr(&mut r, 3).src(e),
         };
-        let src =
-            format!("(defn f [xs : (Vec i64) ys : (Vec i64)] -> (Vec i64)\n  (:ensures (perm? result {}))\n  {})\n", other, body.src());
+        let src = format!(
+            "{d}(defn f [xs : (Vec {t}) ys : (Vec {t})] -> (Vec {t})\n  (:ensures (perm? result {}))\n  {})\n",
+            other,
+            body.src(e),
+            d = ELEM_DECLS,
+            t = e.ty()
+        );
         let (forms, spans) = parse_all_spanned(&src).unwrap();
         let m = lower(&forms, &spans).unwrap();
         let Ok(ty) = warrant::types::check(&m) else { panic!("generated an ill-typed program:\n{}", src) };
@@ -248,8 +298,9 @@ fn proved_permutations_hold_at_run_time() {
             continue;
         }
         proved += 1;
+        proved_of[e as usize] += 1;
         for _ in 0..30 {
-            let full = format!("{}(defn main [] -> (Vec i64) (f {} {}))\n", src, vec_lit(&mut r), vec_lit(&mut r));
+            let full = format!("{}(defn main [] -> (Vec {}) (f {} {}))\n", src, e.ty(), vec_lit(&mut r, e), vec_lit(&mut r, e));
             let (forms, spans) = parse_all_spanned(&full).unwrap();
             let m = lower(&forms, &spans).unwrap();
             let prog = Program::new(&m, &Checks::new(&m, Mode::Runtime, None));
@@ -258,6 +309,7 @@ fn proved_permutations_hold_at_run_time() {
             }
         }
     }
-    eprintln!("proved {} unproved {}", proved, unproved);
+    eprintln!("proved {} unproved {}, proved by element type {:?}", proved, unproved, proved_of);
     assert!(proved >= 50 && unproved >= 50, "proved {} unproved {}", proved, unproved);
+    assert!(proved_of.iter().all(|n| *n >= 5), "proved by element type {:?}", proved_of);
 }

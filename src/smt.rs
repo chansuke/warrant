@@ -253,9 +253,34 @@ pub const PRELUDE: &str = r#"(declare-datatype VI ((mk-VI (arr-VI (Array Int Int
        (forall ((i Int)) (=> (and (<= 0 i) (< i (len-VS a))) (= (select (arr-VS a) i) (select (arr-VS b) i))))))
 "#;
 
-/// Occurrence counts for `perm?`: `(cnt-VI v x)` is how often `x` occurs in
-/// `v`, `(rcnt-VI v lo hi x)` the same within `[lo, hi)`.
-pub const COUNTS: &str = r#"(declare-fun cnt-VI (VI Int) Int)
+/// Occurrence counts for `perm?` on the vector sort `vs` of elements of
+/// sort `es`: `(cnt-VS v x)` is how often `x` occurs in `v`,
+/// `(rcnt-VS v lo hi x)` the same within `[lo, hi)`. Elements are compared
+/// with SMT `=`, which means `=` only for a type without vectors (M4-4).
+pub fn counts_decl(vs: &str, es: &str) -> String {
+    format!(
+        r#"(declare-fun cnt-{s} ({s} {e}) Int)
+(declare-fun rcnt-{s} ({s} Int Int {e}) Int)
+(assert (forall ((v {s}) (x {e})) (! (= (cnt-{s} v x) (rcnt-{s} v 0 (len-{s} v) x)) :pattern ((cnt-{s} v x)))))
+(assert (forall ((v {s}) (a Int) (x {e})) (! (= (rcnt-{s} v a a x) 0) :pattern ((rcnt-{s} v a a x)))))
+(assert (forall ((v {s}) (a Int) (b Int) (c Int) (x {e}))
+  (! (=> (and (<= 0 a) (<= a b) (<= b c) (<= c (len-{s} v))) (= (+ (rcnt-{s} v a b x) (rcnt-{s} v b c x)) (rcnt-{s} v a c x)))
+     :pattern ((rcnt-{s} v a b x) (rcnt-{s} v b c x)))))
+"#,
+        s = vs,
+        e = es
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The counts of i64 vectors are the text they were before M4-4, so the
+    /// proof cache (D15) still holds every proof of a `perm?` on them.
+    #[test]
+    fn the_counts_of_i64_vectors_are_unchanged() {
+        let before = r#"(declare-fun cnt-VI (VI Int) Int)
 (declare-fun rcnt-VI (VI Int Int Int) Int)
 (assert (forall ((v VI) (x Int)) (! (= (cnt-VI v x) (rcnt-VI v 0 (len-VI v) x)) :pattern ((cnt-VI v x)))))
 (assert (forall ((v VI) (a Int) (x Int)) (! (= (rcnt-VI v a a x) 0) :pattern ((rcnt-VI v a a x)))))
@@ -263,10 +288,8 @@ pub const COUNTS: &str = r#"(declare-fun cnt-VI (VI Int) Int)
   (! (=> (and (<= 0 a) (<= a b) (<= b c) (<= c (len-VI v))) (= (+ (rcnt-VI v a b x) (rcnt-VI v b c x)) (rcnt-VI v a c x)))
      :pattern ((rcnt-VI v a b x) (rcnt-VI v b c x)))))
 "#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+        assert_eq!(counts_decl("VI", "Int"), before);
+    }
 
     #[test]
     fn distinct_names_stay_distinct_symbols() {

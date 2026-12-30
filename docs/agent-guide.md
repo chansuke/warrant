@@ -42,8 +42,11 @@ special form. You may call the fixed code and use the types of the spec.
   `(concat v w)`, `(empty? v)`, `(range n)` (0 to n - 1). An index or range
   outside the vector, and the `rest` of an empty one, are errors.
 - `(map f v)`, `(fold f init v)`, `(filter f v)`, `(all? f v)`.
-- `(sorted? v)`: ascending, equal neighbors allowed. `(perm? v w)`: the same
-  elements, each as often, in any order.
+- `(sorted? v)`: ascending, equal neighbors allowed; `v` holds `i64`, so
+  sort records by a key with `(sorted? (map Order.id v))`. `(perm? v w)`: the
+  same elements, each as often, in any order. The elements may be of any type
+  that holds no vector or function, records and enums included, and every
+  field counts.
 - `(record Order [id : i64 tags : (Vec Str)])` at the top level declares a
   type. A field cannot hold a function, and a record cannot contain itself.
   `(Order :id 1 :tags [])` makes a value, with every field in the order of
