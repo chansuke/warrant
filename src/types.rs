@@ -57,6 +57,17 @@ impl Ty {
         }
     }
 
+    /// Whether `perm?` can count values of this type: SMT `=` means `=` on
+    /// them, which is so only without vectors (M4_DESIGN §5.2) and
+    /// functions. An unknown type is not.
+    pub fn is_countable(&self) -> bool {
+        match self {
+            Ty::I64 | Ty::Bool | Ty::Str => true,
+            Ty::Data(r) => r.field_types().all(|t| Ty::from_type(t).is_countable()),
+            Ty::Vec(_) | Ty::Fn(..) | Ty::Var(_) => false,
+        }
+    }
+
     fn has_fn(&self) -> bool {
         match self {
             Ty::Fn(..) => true,
@@ -94,6 +105,8 @@ enum Deferred {
     VariadicValue { var: Ty, builtin: Builtin, at: Pos },
     /// `=` operands must not contain functions.
     Comparable { ty: Ty, at: Pos },
+    /// The elements `perm?` counts must contain no vectors or functions.
+    Countable { ty: Ty, at: Pos },
 }
 
 pub fn check(m: &Module) -> Result<TypeInfo, Vec<Diag>> {
@@ -242,6 +255,17 @@ impl Infer<'_> {
                         ));
                     }
                 }
+                Deferred::Countable { ty, at } => {
+                    let t = self.resolve(&ty);
+                    // An element type left unknown is reported below.
+                    if !t.is_countable() && !t.has_var() {
+                        let msg = format!(
+                            "perm? counts elements that hold no vector or function, got {}; compare a key instead, as (perm? (map f v) (map f w))",
+                            t.to_sexp()
+                        );
+                        return Err(Diag::new(ErrorKind::Type, at, msg));
+                    }
+                }
             }
         }
         for &id in &self.visited {
@@ -323,7 +347,11 @@ impl Infer<'_> {
                 Shape::Fixed(vec![fun(vec![a.clone()], Bool), vec(&a)], Bool)
             }
             B::IsSorted => Shape::Fixed(vec![vec(&I64)], Bool),
-            B::IsPerm => Shape::Fixed(vec![vec(&I64), vec(&I64)], Bool),
+            // `infer` checks that the elements are countable.
+            B::IsPerm => {
+                let a = self.fresh();
+                Shape::Fixed(vec![vec(&a), vec(&a)], Bool)
+            }
             B::Print => Shape::Variadic { min: 0, arg: None, ret: Bool },
         }
     }
@@ -354,7 +382,12 @@ impl Infer<'_> {
                 Ty::Fn(d.params.iter().map(|p| Ty::from_type(&p.ty)).collect(), Box::new(Ty::from_type(&d.ret)))
             }
             ExprKind::Builtin(b) => match self.shape(*b) {
-                Shape::Fixed(ps, r) => Ty::Fn(ps, Box::new(r)),
+                Shape::Fixed(ps, r) => {
+                    if let (Builtin::IsPerm, Ty::Vec(elem)) = (*b, &ps[0]) {
+                        self.deferred.push(Deferred::Countable { ty: (**elem).clone(), at: e.at });
+                    }
+                    Ty::Fn(ps, Box::new(r))
+                }
                 Shape::Variadic { .. } => {
                     let var = self.fresh();
                     self.deferred.push(Deferred::VariadicValue { var: var.clone(), builtin: *b, at: e.at });
@@ -656,6 +689,8 @@ mod tests {
             ("(map P.x ps)", "(Vec i64)"),
             ("(= ps [p (get ps 0)])", "Bool"),
             ("(map (fn [a] (P.with a :x 1)) (cons p ps))", "(Vec P)"),
+            // P holds no vector, so `perm?` counts it (M4-4).
+            ("(perm? ps (cons p ps))", "Bool"),
         ] {
             assert!(check_src(&of(body, ret)).is_ok(), "{}", body);
         }
@@ -669,11 +704,45 @@ mod tests {
             ("(P.with q :x 1)", "P", "type", "the value P.with copies: expected P, got Q"),
             ("(P.x p p)", "i64", "arity", "P.x expects 1 args, got 2"),
             ("(map P.x [q])", "(Vec i64)", "type", "expected (Vec P), got (Vec Q)"),
-            ("(perm? ps ps)", "Bool", "type", "expected (Vec i64), got (Vec P)"),
+            ("(perm? ps [q])", "Bool", "type", "argument of perm?: expected (Vec P), got (Vec Q)"),
         ] {
             let (k, l, _, msg) = first_err(&of(body, ret));
             assert_eq!((k, l), (kind, 4), "{}: {}", body, msg);
             assert!(msg.contains(want), "{}: {}", body, msg);
+        }
+    }
+
+    /// `perm?` counts with SMT `=`, which means `=` only on values without
+    /// vectors (M4_DESIGN §5.2, §5.4).
+    #[test]
+    fn perm_counts_values_without_vectors() {
+        let decls = "(record P [x : i64 s : Str])
+(record T [x : i64 v : (Vec i64)])
+(enum E (A [p : P]) (B []))
+(enum F (C [t : T]) (D []))
+";
+        for (params, args) in [
+            ("[a : (Vec i64) b : (Vec i64)]", "a b"),
+            ("[a : (Vec Bool) b : (Vec Bool)]", "a b"),
+            ("[a : (Vec Str) b : (Vec Str)]", "a b"),
+            ("[a : (Vec P) b : (Vec P)]", "a b"),
+            ("[a : (Vec E) b : (Vec E)]", "a (cons (E.B) b)"),
+        ] {
+            let src = format!("{}(defn f {} -> Bool (perm? {}))", decls, params, args);
+            assert!(check_src(&src).is_ok(), "{}", src);
+        }
+        for (params, args, got) in [
+            ("[a : (Vec (Vec i64))]", "a a", "(Vec i64)"),
+            ("[a : (Vec T)]", "a a", "T"),
+            ("[a : (Vec F)]", "a a", "F"),
+            ("[a : (Vec (Fn [i64] i64))]", "a a", "(Fn [i64] i64)"),
+            // Also as a value.
+            ("[a : (Vec T)]", "a a) (map (fn [g] (g a a)) [perm?]", "T"),
+        ] {
+            let src = format!("{}(defn f {} -> Bool (do (perm? {}) true))", decls, params, args);
+            let (k, l, _, msg) = first_err(&src);
+            assert_eq!((k, l), ("type", 5), "{}: {}", src, msg);
+            assert!(msg.contains(&format!("perm? counts elements that hold no vector or function, got {};", got)), "{}: {}", src, msg);
         }
     }
 

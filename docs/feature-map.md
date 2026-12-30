@@ -9,6 +9,7 @@ commits and pull requests. `docs/architecture.md` describes each module.
 | Wisp view | `fmt`, reading `.wisp` | `wisp.rs` | `tests/m0.rs`, `tests/properties.rs` |
 | Lowering and name resolution | `check`, `run`, `bench` (builtin names are reserved, D41) | `ast.rs` | `ast.rs`, `tests/cli.rs` |
 | Records | `(record Name [field : T ...])` in every command (D53, D54) | `ast.rs` (`TypeDef`), `types.rs`, `smt.rs` (`record_decl`), `vc.rs`, `value.rs` (`Data`) | `tests/records.rs`, `tests/encoding.rs`, `tests/bypass.rs`, `vc.rs` |
+| `perm?` beyond i64 | `perm?` on vectors of any type without vectors or functions (M4-4) | `types.rs` (`is_countable`), `smt.rs` (`counts_decl`), `vc.rs` (`is_perm`), `rt.rs` (`order`) | `vc.rs`, `types.rs`, `tests/soundness.rs`, `tests/records.rs`, `tests/encoding.rs` |
 | Enums and `match` | `(enum Name (Ctor [field : T ...]) ...)` and `(match E ARM ...)` in every command (D55, D61) | `ast.rs` (`TypeDef`, `match_`), `types.rs`, `smt.rs` (`record_decl`, `is_ctor`), `vc.rs` (`match_`), `solver.rs` (`render`), `ir.rs`, `rt.rs` | `tests/records.rs`, `tests/encoding.rs`, `tests/soundness.rs`, `tests/bypass.rs`, `vc.rs`, `ast.rs` |
 | Type checking | `check`, `run`, `bench` (`--no-typecheck` skips) | `types.rs` | `types.rs`, `tests/cli.rs` |
 | Effect checking | `check`, `run`, `bench` | `effects.rs`, and at run time `rt.rs` | `effects.rs`, `tests/m0.rs` |

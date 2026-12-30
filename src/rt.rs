@@ -128,6 +128,40 @@ fn values_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether `perm?` can count the value: one with no vector or function in
+/// it, as the type checker requires.
+fn countable(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) => true,
+        Value::Data(d) => d.fields.iter().all(countable),
+        _ => false,
+    }
+}
+
+/// A total order on countable values, under which values `values_eq` calls
+/// equal sit next to each other. Values of different types, which only an
+/// unchecked program mixes, are ordered by kind.
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let kind = |v: &Value| match v {
+        Value::Int(_) => 0,
+        Value::Bool(_) => 1,
+        Value::Str(_) => 2,
+        _ => 3,
+    };
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (Value::Data(x), Value::Data(y)) => {
+            // Two types of one name are one type: names are unique.
+            let by_fields = || x.fields.iter().zip(&y.fields).map(|(p, q)| order(p, q)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+            x.ty.name.cmp(&y.ty.name).then(x.ctor.cmp(&y.ctor)).then_with(by_fields)
+        }
+        _ => kind(a).cmp(&kind(b)),
+    }
+}
+
 fn int(v: &Value, op: &str) -> R<i64> {
     match v {
         Value::Int(n) => Ok(*n),
@@ -836,12 +870,30 @@ impl<'p> Interp<'p> {
             }
             B::IsPerm => {
                 arity(name, &args, 2)?;
-                let to_ints = |v: &Value| -> R<Vec<i64>> {
-                    let mut out = vecv(v, name)?.iter().map(|x| int(x, name)).collect::<R<Vec<i64>>>()?;
+                // Integers, the common case, are sorted as they are.
+                let ints = |v: &Value| -> Option<Vec<i64>> {
+                    let mut out = vecv(v, name)
+                        .ok()?
+                        .iter()
+                        .map(|x| if let Value::Int(n) = x { Some(*n) } else { None })
+                        .collect::<Option<Vec<i64>>>()?;
                     out.sort_unstable();
+                    Some(out)
+                };
+                if let (Some(a), Some(b)) = (ints(&args[0]), ints(&args[1])) {
+                    return Ok(Value::Bool(a == b));
+                }
+                let sorted = |v: &Value| -> R<Vec<Value>> {
+                    let mut out = vecv(v, name)?.to_vec();
+                    if let Some(bad) = out.iter().find(|x| !countable(x)) {
+                        let msg = format!("(perm? ...) counts elements without vectors or functions, got {}", type_name(bad));
+                        return Err(RtError::new(ErrorKind::Type, msg));
+                    }
+                    out.sort_by(order);
                     Ok(out)
                 };
-                Ok(Value::Bool(to_ints(&args[0])? == to_ints(&args[1])?))
+                let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
+                Ok(Value::Bool(a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| values_eq(x, y))))
             }
             B::Print => {
                 self.check_effect("io", "print")?;

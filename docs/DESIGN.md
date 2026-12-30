@@ -110,7 +110,7 @@ AIエージェントが主に実装を書き、**人間はボトルネックに�
 
 - 特殊形式: `if`（else 必須）、`let [x e ...]`、`fn [x] ...`、`do`、`and`、`or`、`match`（M4-3）
 - 値: i64（オーバーフローはエラー。ラップしない）、bool、str、vec、record、enum、関数
-- 組み込み: `+ - * / mod = < <= > >= not len get slice rest concat cons empty? range vec map fold filter all? sorted? perm? print`（`all?` は M1 で追加、D18）
+- 組み込み: `+ - * / mod = < <= > >= not len get slice rest concat cons empty? range vec map fold filter all? sorted? perm? print`（`all?` は M1 で追加、D18）。`sorted?` は i64 のベクタだけ、`perm?` はベクタと関数を含まない型のベクタ（M4-4）
 - `print` は呼び出しごとに `(print ARG...)` を1行で stdout に出す。文字列は引用符で囲む（D43）
 - `print` だけがエフェクト `io` を持つ。エフェクト検査は**推移的**（呼び出し元すべての宣言を確認）
 - M1 から、エフェクトは実行前にも検査する。関数ごとに呼び出しグラフの不動点で推論し、宣言がそれを含まなければ `(error :kind effect :at ... :msg "... via (log print)")`。宣言のない関数は `check` に `:effects undeclared :inferred [...]` と出る。静的に呼び出し先が分からない関数値（注釈のないラムダ引数など）は `io` を持つと見なす

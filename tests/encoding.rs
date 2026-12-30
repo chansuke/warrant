@@ -342,7 +342,11 @@ impl Gen {
                 format!("({} {} {})", op, self.expr(T::Bool, d), self.expr(T::Bool, d))
             }
             5 => format!("(sorted? {})", self.expr(T::Ints, d)),
-            6 => format!("(perm? {} {})", self.expr(T::Ints, d), self.expr(T::Ints, d)),
+            6 => {
+                // Every vector here of elements without vectors (M4-4).
+                let of = self.r.ty(&[T::Ints, T::Ints, T::Bools, T::Strs]);
+                format!("(perm? {} {})", self.expr(of, d), self.expr(of, d))
+            }
             _ => {
                 let of = self.r.ty(&T::ELEMS);
                 format!("(all? {} {})", self.lambda(of, T::Bool, d), self.expr(of.vec(), d))
